@@ -1,5 +1,8 @@
 import io
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +19,8 @@ from app.core.exceptions import IngestionError, VectorDBError
 from app.db.qdrant import init_collection
 from app.main import app
 from app.schemas.document import Chunk, IngestFromStorageRequest, IngestionResult
+from app.services.embedding import EmbeddingService
+from app.services.ingestion.chunker import TextChunker
 from app.services.ingestion.pipeline import IngestionPipeline
 
 
@@ -643,7 +648,7 @@ def test_superseded_ingestion_attempt_aborts_before_writing_and_skips_callback()
 
     seq1 = pipeline.register_document_attempt("doc-race")
 
-    def _embed_while_superseded(_texts: list[str]) -> list[list[float]]:
+    def _embed_while_superseded(_texts: list[str], **_kwargs) -> list[list[float]]:
         # Giả lập có yêu cầu retry mới đến trong lúc luồng cũ đang chờ tạo embedding
         pipeline.register_document_attempt("doc-race")
         return [[0.2] * 768]
@@ -688,4 +693,107 @@ def test_superseded_ingestion_attempt_aborts_before_writing_and_skips_callback()
     mock_storage.download_file.assert_not_called()
     mock_qdrant.upsert.assert_not_called()
     mock_post.assert_not_called()
+
+
+def test_pipeline_aborts_between_embedding_batches_when_superseded(monkeypatch):
+    """Nếu có retry/delete mới xuất hiện sau batch đầu, phải dừng ngay trước batch tiếp theo."""
+    monkeypatch.setattr(settings, "EMBEDDING_BATCH_SIZE", 2)
+    text_content = "\n\n".join(
+        f"Đoạn văn bản quy chế học vụ số {i:02d} khá dài." for i in range(5)
+    )
+    mock_storage = MagicMock()
+    mock_storage.download_file.return_value = text_content.encode("utf-8")
+    mock_qdrant = MagicMock()
+    mock_qdrant.collection_exists.return_value = True
+    embed_service = EmbeddingService(rpm_limit=0)
+
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant):
+        pipeline = IngestionPipeline(
+            chunker=TextChunker(chunk_size=60, chunk_overlap=10),
+            embed_service=embed_service,
+            storage=mock_storage,
+        )
+
+    seq1 = pipeline.register_document_attempt("doc-abort-mid")
+    mock_vector = [0.2] * settings.QDRANT_VECTOR_SIZE
+
+    def _fake_embed(**kwargs):
+        pipeline.register_document_attempt("doc-abort-mid")
+        return {"embedding": [mock_vector] * len(kwargs["content"])}
+
+    with (
+        patch("app.services.ingestion.pipeline.init_collection"),
+        patch("app.services.embedding.genai.configure"),
+        patch("app.services.embedding.genai.embed_content", side_effect=_fake_embed) as mock_embed,
+    ):
+        result = pipeline.ingest_from_storage(
+            document_id="doc-abort-mid",
+            file_key="documents/doc-abort-mid.txt",
+            filename="abort.txt",
+            attempt_seq=seq1,
+        )
+
+    assert result.status == "superseded"
+    assert result.successful_chunks == 0
+    assert mock_embed.call_count == 1
+    mock_storage.upload_text.assert_not_called()
+    mock_qdrant.upsert.assert_not_called()
+
+
+def test_ingest_from_storage_serializes_concurrent_documents():
+    """Hai tài liệu khác nhau nạp nền cùng lúc phải chạy tuần tự qua _ingest_execution_lock."""
+    mock_storage = MagicMock()
+    mock_storage.download_file.return_value = "Nội dung tài liệu thử nghiệm.".encode()
+    mock_qdrant = MagicMock()
+    mock_qdrant.collection_exists.return_value = True
+    mock_embedding = MagicMock()
+
+    state_lock = threading.Lock()
+    active_count = 0
+    max_active = 0
+
+    def _slow_embed(texts: list[str], **_kwargs) -> list[list[float]]:
+        nonlocal active_count, max_active
+        with state_lock:
+            active_count += 1
+            max_active = max(max_active, active_count)
+        try:
+            time.sleep(0.05)
+            return [[0.1] * 768 for _ in texts]
+        finally:
+            with state_lock:
+                active_count -= 1
+
+    mock_embedding.embed_texts.side_effect = _slow_embed
+
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant):
+        pipeline = IngestionPipeline(embed_service=mock_embedding, storage=mock_storage)
+
+    seq1 = pipeline.register_document_attempt("doc-seq-1")
+    seq2 = pipeline.register_document_attempt("doc-seq-2")
+
+    with (
+        patch("app.services.ingestion.pipeline.init_collection"),
+        ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        future1 = executor.submit(
+            pipeline.ingest_from_storage,
+            document_id="doc-seq-1",
+            file_key="documents/doc-seq-1.txt",
+            filename="doc1.txt",
+            attempt_seq=seq1,
+        )
+        future2 = executor.submit(
+            pipeline.ingest_from_storage,
+            document_id="doc-seq-2",
+            file_key="documents/doc-seq-2.txt",
+            filename="doc2.txt",
+            attempt_seq=seq2,
+        )
+        result1 = future1.result(timeout=2.0)
+        result2 = future2.result(timeout=2.0)
+
+    assert max_active == 1
+    assert result1.status == "success"
+    assert result2.status == "success"
 

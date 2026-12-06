@@ -1,5 +1,6 @@
 import threading
 import time
+from collections.abc import Callable
 
 import google.generativeai as genai
 
@@ -123,11 +124,19 @@ class EmbeddingService:
                 self._window_count = count
                 self._window_tokens = estimated_tokens
 
-    def _wait_for_rate_window(self, count: int, estimated_tokens: int = 0) -> None:
+    def _wait_for_rate_window(
+        self,
+        count: int,
+        estimated_tokens: int = 0,
+        *,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> bool:
         """Chủ động chờ sang cửa sổ 60s mới nếu sắp vượt ngưỡng rpm_limit hoặc tpm_limit."""
         with self._rate_lock:
+            if should_abort is not None and should_abort():
+                return False
             if self.rpm_limit <= 0 and self.tpm_limit <= 0:
-                return
+                return True
 
             now = time.monotonic()
             if self._window_start is None or now - self._window_start >= 60.0:
@@ -159,9 +168,12 @@ class EmbeddingService:
                 self._window_start = time.monotonic()
                 self._window_count = 0
                 self._window_tokens = 0
+                if should_abort is not None and should_abort():
+                    return False
 
             self._window_count += count
             self._window_tokens += estimated_tokens
+            return True
 
     def _call_embed_with_status(
         self,
@@ -170,6 +182,7 @@ class EmbeddingService:
         error_prefix: str,
         *,
         retry_transient: bool = True,
+        should_abort: Callable[[], bool] | None = None,
     ) -> tuple[list[float] | list[list[float]], bool]:
         """Gọi Gemini Embedding API; trả về vector kèm cờ cho biết có phải retry 429 hay không."""
         self._ensure_configured()
@@ -178,6 +191,8 @@ class EmbeddingService:
         was_rate_limited = False
 
         while True:
+            if should_abort is not None and should_abort():
+                return [], was_rate_limited
             try:
                 result = genai.embed_content(
                     model=self.model,
@@ -196,6 +211,8 @@ class EmbeddingService:
                             f"{error_prefix}: Gemini Embedding đã hết hạn mức ngày (RPD): {e}"
                         ) from e
                     if rate_limit_attempts < self.max_retries:
+                        if should_abort is not None and should_abort():
+                            return [], was_rate_limited
                         rate_limit_attempts += 1
                         was_rate_limited = True
                         logger.warning(
@@ -205,12 +222,16 @@ class EmbeddingService:
                             self.RATE_LIMIT_WAIT_SECONDS,
                         )
                         time.sleep(self.RATE_LIMIT_WAIT_SECONDS)
+                        if should_abort is not None and should_abort():
+                            return [], was_rate_limited
                         continue
                 elif (
                     retry_transient
                     and transient_attempts < self.transient_max_retries
                     and self._is_transient_error(e, err_msg)
                 ):
+                    if should_abort is not None and should_abort():
+                        return [], was_rate_limited
                     delay = self.TRANSIENT_RETRY_BASE_SECONDS * (2**transient_attempts)
                     transient_attempts += 1
                     logger.warning(
@@ -221,6 +242,8 @@ class EmbeddingService:
                         delay,
                     )
                     time.sleep(delay)
+                    if should_abort is not None and should_abort():
+                        return [], was_rate_limited
                     continue
 
                 logger.error("Lỗi khi gọi Gemini Embedding API: %s", err_msg)
@@ -243,7 +266,12 @@ class EmbeddingService:
         )
         return embeddings
 
-    def embed_texts(self, texts: list[str], batch_size: int | None = None) -> list[list[float]]:
+    def embed_texts(
+        self,
+        texts: list[str],
+        batch_size: int | None = None,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> list[list[float]]:
         """Tạo embedding cho danh sách đoạn văn bản theo từng mẻ (batch) vừa giới hạn TPM/RPM."""
         if not texts:
             return []
@@ -263,6 +291,9 @@ class EmbeddingService:
         idx = 0
         total = len(texts)
         while idx < total:
+            if should_abort is not None and should_abort():
+                return []
+
             batch: list[str] = []
             batch_tokens = 0
             while idx < total and len(batch) < effective_batch_size:
@@ -278,12 +309,22 @@ class EmbeddingService:
                 batch_tokens += next_tokens
                 idx += 1
 
-            self._wait_for_rate_window(len(batch), estimated_tokens=batch_tokens)
+            if not self._wait_for_rate_window(
+                len(batch),
+                estimated_tokens=batch_tokens,
+                should_abort=should_abort,
+            ):
+                return []
+
             batch_embeddings, was_retried = self._call_embed_with_status(
                 content=batch,
                 task_type="retrieval_document",
                 error_prefix="Lỗi tạo embedding",
+                should_abort=should_abort,
             )
+            if should_abort is not None and should_abort():
+                return []
+
             for emb in batch_embeddings:
                 self._validate_vector(emb)
             self._record_batch_completion(
