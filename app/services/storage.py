@@ -82,5 +82,27 @@ class StorageAdapter:
             logger.error("Lỗi khi ghi file '%s' lên Storage: %s", cleaned_key, str(e))
             raise StorageError(f"Không thể ghi file '{cleaned_key}' lên Storage: {e}") from e
 
+    def delete_file(self, file_key: str) -> None:
+        """Xóa một object khỏi RustFS/S3 (idempotent nếu object không tồn tại)."""
+        cleaned_key = (file_key or "").strip()
+        if not cleaned_key:
+            raise StorageError("Thiếu file_key khi xóa file trên Storage.")
+
+        try:
+            self.client.delete_object(
+                Bucket=self.bucket_name,
+                Key=cleaned_key,
+            )
+        except ClientError as e:
+            error_code = str(e.response.get("Error", {}).get("Code", ""))
+            if error_code in {"NoSuchKey", "404", "NotFound"}:
+                logger.info("File '%s' không tồn tại trên Storage khi xóa, bỏ qua.", cleaned_key)
+                return
+            logger.error("Lỗi khi xóa file '%s' trên Storage: %s", cleaned_key, str(e))
+            raise StorageError(f"Không thể xóa file '{cleaned_key}' trên Storage: {e}") from e
+        except BotoCoreError as e:
+            logger.error("Lỗi khi xóa file '%s' trên Storage: %s", cleaned_key, str(e))
+            raise StorageError(f"Không thể xóa file '{cleaned_key}' trên Storage: {e}") from e
+
 
 storage_adapter = StorageAdapter()

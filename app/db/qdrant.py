@@ -1,5 +1,5 @@
 from qdrant_client import QdrantClient
-from qdrant_client.http.models import Distance, VectorParams
+from qdrant_client.http.models import Distance, PayloadSchemaType, VectorParams
 
 from app.core.config import settings
 from app.core.exceptions import VectorDBError
@@ -54,6 +54,19 @@ def init_collection(client: QdrantClient | None = None, recreate: bool = False) 
             logger.info("Collection '%s' đã được tạo thành công.", collection_name)
         else:
             logger.info("Collection '%s' đã tồn tại sẵn sàng.", collection_name)
+
+        try:
+            client.create_payload_index(
+                collection_name=collection_name,
+                field_name="document_id",
+                field_schema=PayloadSchemaType.KEYWORD,
+            )
+        except Exception as index_err:
+            logger.warning(
+                "Không thể tạo payload index cho trường 'document_id' trên collection '%s': %s",
+                collection_name,
+                str(index_err),
+            )
     except Exception as e:
         logger.error("Lỗi khởi tạo collection Qdrant: %s", str(e))
         raise VectorDBError(f"Không thể khởi tạo collection: {e}") from e

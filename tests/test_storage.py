@@ -71,3 +71,32 @@ def test_storage_adapter_upload_text_and_error_handling():
     )
     with pytest.raises(StorageError):
         adapter.upload_text("extracted/doc-1.md", "content")
+
+
+def test_storage_adapter_delete_file_success_idempotent_and_errors():
+    """Kiểm tra delete_file xóa object, bỏ qua NoSuchKey/404 và map lỗi khác sang StorageError."""
+    mock_client = MagicMock()
+    adapter = StorageAdapter(s3_client=mock_client, bucket_name="sia-documents")
+
+    adapter.delete_file("  extracted/doc-1.md  ")
+    mock_client.delete_object.assert_called_once_with(
+        Bucket="sia-documents",
+        Key="extracted/doc-1.md",
+    )
+
+    with pytest.raises(StorageError):
+        adapter.delete_file("   ")
+
+    for missing_code in ("NoSuchKey", "404", "NotFound"):
+        mock_client.delete_object.side_effect = ClientError(
+            {"Error": {"Code": missing_code, "Message": "Not found"}},
+            "DeleteObject",
+        )
+        adapter.delete_file("extracted/missing.md")
+
+    mock_client.delete_object.side_effect = ClientError(
+        {"Error": {"Code": "AccessDenied", "Message": "Forbidden"}},
+        "DeleteObject",
+    )
+    with pytest.raises(StorageError):
+        adapter.delete_file("extracted/forbidden.md")
