@@ -21,6 +21,9 @@ def test_storage_adapter_creates_path_style_s3_client(monkeypatch):
     assert client is mock_client
     call_kwargs = mock_boto.call_args.kwargs
     assert call_kwargs["config"].s3 == {"addressing_style": "path"}
+    assert call_kwargs["config"].connect_timeout == 5
+    assert call_kwargs["config"].read_timeout == 15
+    assert call_kwargs["config"].retries == {"max_attempts": 2, "mode": "standard"}
 
 
 def test_storage_adapter_raises_when_credentials_missing(monkeypatch):

@@ -967,3 +967,43 @@ def test_pipeline_rechecks_superseded_before_and_between_writes_and_rolls_back()
     assert mock_qdrant.delete.call_count == 2
     mock_storage.delete_file.assert_called_once_with("extracted/doc-upsert-abort.md")
 
+
+def test_callback_uses_exponential_backoff_for_five_attempts():
+    """Callback lỗi 503 liên tiếp phải thử đủ 5 lần với độ trễ lũy thừa [1s, 2s, 4s, 8s]."""
+    callback_url = "http://localhost:8080/api/internal/documents/doc-cb-5/rag-status"
+    payload = IngestFromStorageRequest(
+        document_id="doc-cb-5",
+        file_key="documents/doc-cb-5.pdf",
+        filename="cb5.pdf",
+        callback_url=callback_url,
+    )
+    req = httpx.Request("POST", callback_url)
+    resp_503 = httpx.Response(503, request=req)
+
+    with (
+        patch(
+            "app.api.v1.routers.documents.ingestion_pipeline.ingest_from_storage",
+            return_value=IngestionResult(
+                total_files=1,
+                total_chunks=2,
+                successful_chunks=2,
+                failed_files=[],
+                status="success",
+            ),
+        ),
+        patch(
+            "app.api.v1.routers.documents.httpx.post",
+            side_effect=httpx.HTTPStatusError("503", request=req, response=resp_503),
+        ) as mock_post,
+        patch("app.api.v1.routers.documents.time.sleep") as mock_sleep,
+    ):
+        _run_storage_ingestion_task(payload)
+
+    assert mock_post.call_count == 5
+    assert [call_arg.args[0] for call_arg in mock_sleep.call_args_list] == [
+        1.0,
+        2.0,
+        4.0,
+        8.0,
+    ]
+

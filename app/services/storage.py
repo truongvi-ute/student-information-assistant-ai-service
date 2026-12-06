@@ -35,7 +35,12 @@ class StorageAdapter:
                 aws_access_key_id=settings.STORAGE_ACCESS_KEY,
                 aws_secret_access_key=settings.STORAGE_SECRET_KEY,
                 region_name=settings.STORAGE_REGION,
-                config=Config(s3={"addressing_style": "path"}),
+                config=Config(
+                    s3={"addressing_style": "path"},
+                    connect_timeout=5,
+                    read_timeout=15,
+                    retries={"max_attempts": 2, "mode": "standard"},
+                ),
             )
         return self._lazy_client
 

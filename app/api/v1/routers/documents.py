@@ -23,7 +23,7 @@ from app.services.ingestion.pipeline import ingestion_pipeline
 
 router = APIRouter()
 
-CALLBACK_MAX_ATTEMPTS = 3
+CALLBACK_MAX_ATTEMPTS = 5
 CALLBACK_RETRY_BASE_DELAY_SECONDS = 1.0
 MAX_UPLOAD_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MiB
 UPLOAD_READ_CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MiB
@@ -88,7 +88,7 @@ def _send_rag_status_callback(callback_url: str, body: dict[str, Any]) -> None:
             last_error = e
 
         if attempt < CALLBACK_MAX_ATTEMPTS:
-            delay = CALLBACK_RETRY_BASE_DELAY_SECONDS * attempt
+            delay = CALLBACK_RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1))
             logger.warning(
                 "Gửi callback RAG tới %s thất bại (lần %d/%d): %s. Thử lại sau %.1fs...",
                 callback_url,
