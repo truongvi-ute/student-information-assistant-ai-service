@@ -1,6 +1,24 @@
+import re
 from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
+
+_SAFE_DOCUMENT_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_safe_document_id(value: str) -> str:
+    """Chuẩn hóa và kiểm tra document_id an toàn (chống path traversal trên Storage/URL)."""
+    cleaned = (value or "").strip()
+    if not cleaned:
+        raise ValueError("document_id không được để trống")
+    if (
+        cleaned in {".", ".."}
+        or ".." in cleaned
+        or cleaned.endswith(".")
+        or not _SAFE_DOCUMENT_ID_RE.fullmatch(cleaned)
+    ):
+        raise ValueError("document_id chứa ký tự không hợp lệ")
+    return cleaned
 
 
 class ExtractedDocument(BaseModel):
@@ -46,7 +64,10 @@ class IngestionResult(BaseModel):
         default_factory=list,
         description="Danh sách tên file gặp lỗi trong quá trình xử lý",
     )
-    status: str = Field(default="success", description="Trạng thái thực thi (success, empty, failed...)")
+    status: str = Field(
+        default="success",
+        description="Trạng thái thực thi (success, empty, no_chunks, superseded, failed...)",
+    )
 
 
 class CollectionStatsResponse(BaseModel):
@@ -73,7 +94,12 @@ class IngestFromStorageRequest(BaseModel):
         description="Metadata nghiệp vụ bổ sung lưu kèm vào Qdrant payload",
     )
 
-    @field_validator("document_id", "file_key", "filename")
+    @field_validator("document_id")
+    @classmethod
+    def validate_document_id(cls, v: str) -> str:
+        return validate_safe_document_id(v)
+
+    @field_validator("file_key", "filename")
     @classmethod
     def validate_not_blank(cls, v: str) -> str:
         cleaned = v.strip()
@@ -88,3 +114,11 @@ class IngestFromStorageResponse(BaseModel):
     status: str = Field(default="processing", description="Trạng thái tiếp nhận")
     document_id: str = Field(..., description="UUID tài liệu đang xử lý")
     message: str = Field(..., description="Thông báo trạng thái")
+
+
+class DeleteDocumentResponse(BaseModel):
+    """Phản hồi sau khi xóa toàn bộ vector của một tài liệu khỏi Qdrant."""
+
+    status: str = Field(default="deleted", description="Trạng thái thực thi")
+    document_id: str = Field(..., description="UUID tài liệu đã xóa vector")
+    message: str = Field(..., description="Thông báo kết quả")

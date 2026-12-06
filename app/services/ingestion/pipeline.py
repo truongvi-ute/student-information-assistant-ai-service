@@ -1,5 +1,8 @@
+import contextlib
 import re
+import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +15,15 @@ from qdrant_client.http.models import (
 )
 
 from app.core.config import settings
-from app.core.exceptions import IngestionError
+from app.core.exceptions import IngestionError, VectorDBError
 from app.core.logging import logger
 from app.db.qdrant import get_qdrant_client, init_collection
-from app.schemas.document import Chunk, ExtractedDocument, IngestionResult
+from app.schemas.document import (
+    Chunk,
+    ExtractedDocument,
+    IngestionResult,
+    validate_safe_document_id,
+)
 from app.services.embedding import EmbeddingService, embedding_service
 from app.services.ingestion.chunker import TextChunker, text_chunker
 from app.services.ingestion.loader import DocumentLoader, document_loader
@@ -42,6 +50,44 @@ class IngestionPipeline:
         self.embedding_service = embed_service or embedding_service
         self.storage_adapter = storage or storage_adapter
         self.qdrant_client = get_qdrant_client()
+        self._doc_locks: dict[str, threading.Lock] = {}
+        self._doc_attempt_seq: dict[str, int] = {}
+        self._doc_locks_guard = threading.Lock()
+
+    @staticmethod
+    def _validate_document_id(document_id: str) -> str:
+        """Kiểm tra document_id hợp lệ và ném IngestionError nếu vi phạm."""
+        try:
+            return validate_safe_document_id(document_id)
+        except ValueError as e:
+            raise IngestionError(str(e)) from e
+
+    def _get_document_lock(self, document_id: str) -> threading.Lock:
+        """Lấy hoặc khởi tạo lock riêng theo document_id để tuần tự hóa ingest/retry/delete."""
+        with self._doc_locks_guard:
+            lock = self._doc_locks.get(document_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._doc_locks[document_id] = lock
+            return lock
+
+    def register_document_attempt(self, document_id: str) -> int:
+        """Cấp số thứ tự phiên xử lý mới nhất cho document_id để vô hiệu hóa các tác vụ cũ đến trễ."""
+        cleaned_doc_id = self._validate_document_id(document_id)
+        with self._doc_locks_guard:
+            next_seq = self._doc_attempt_seq.get(cleaned_doc_id, 0) + 1
+            self._doc_attempt_seq[cleaned_doc_id] = next_seq
+            return next_seq
+
+    def is_current_attempt(
+        self, document_id: str, attempt_seq: int | None
+    ) -> bool:
+        """Kiểm tra phiên nạp hiện tại còn hiệu lực hay đã bị thay thế bởi retry/delete mới hơn."""
+        if attempt_seq is None:
+            return True
+        cleaned_doc_id = self._validate_document_id(document_id)
+        with self._doc_locks_guard:
+            return self._doc_attempt_seq.get(cleaned_doc_id, 0) == attempt_seq
 
     @staticmethod
     def generate_point_id(source: str, chunk_index: int) -> str:
@@ -49,10 +95,11 @@ class IngestionPipeline:
         unique_key = f"{source}::{chunk_index}"
         return str(uuid.uuid5(uuid.NAMESPACE_URL, unique_key))
 
-    @staticmethod
-    def build_extracted_markdown_key(document_id: str) -> str:
+    @classmethod
+    def build_extracted_markdown_key(cls, document_id: str) -> str:
         """Quy ước object key của bản Markdown chuẩn hóa trên RustFS/S3."""
-        return f"extracted/{document_id}.md"
+        cleaned_doc_id = cls._validate_document_id(document_id)
+        return f"extracted/{cleaned_doc_id}.md"
 
     @staticmethod
     def _normalize_context_part(
@@ -104,7 +151,54 @@ class IngestionPipeline:
                     ]
                 )
             ),
+            wait=True,
         )
+
+    def delete_document(
+        self,
+        document_id: str,
+        delete_extracted_markdown: bool = True,
+    ) -> None:
+        """Xóa toàn bộ vector của document_id khỏi Qdrant và dọn best-effort bản Markdown đã trích xuất."""
+        cleaned_doc_id = self._validate_document_id(document_id)
+        # Vô hiệu hóa ngay mọi phiên nạp nền cũ của tài liệu này đang xếp hàng hoặc đang tạo embedding
+        self.register_document_attempt(cleaned_doc_id)
+
+        with self._get_document_lock(cleaned_doc_id):
+            try:
+                if self.qdrant_client.collection_exists(settings.QDRANT_COLLECTION):
+                    self._delete_existing_document_points(cleaned_doc_id)
+                    logger.info(
+                        "Đã xóa toàn bộ vector của tài liệu '%s' khỏi Qdrant collection '%s'.",
+                        cleaned_doc_id,
+                        settings.QDRANT_COLLECTION,
+                    )
+                else:
+                    logger.info(
+                        "Collection '%s' chưa tồn tại khi xóa tài liệu '%s', bỏ qua.",
+                        settings.QDRANT_COLLECTION,
+                        cleaned_doc_id,
+                    )
+            except Exception as e:
+                logger.error(
+                    "Lỗi khi xóa vector của tài liệu '%s' khỏi Qdrant: %s",
+                    cleaned_doc_id,
+                    str(e),
+                )
+                raise VectorDBError(
+                    f"Không thể xóa vector của tài liệu '{cleaned_doc_id}' khỏi Qdrant: {e}"
+                ) from e
+
+            if delete_extracted_markdown:
+                extracted_key = self.build_extracted_markdown_key(cleaned_doc_id)
+                try:
+                    self.storage_adapter.delete_file(extracted_key)
+                except Exception as storage_err:
+                    logger.warning(
+                        "Không thể xóa bản Markdown '%s' trên Storage cho tài liệu đã lưu trữ: %s",
+                        extracted_key,
+                        str(storage_err),
+                    )
 
     def _index_documents(
         self,
@@ -112,6 +206,7 @@ class IngestionPipeline:
         total_files: int,
         failed_files: list[str],
         upload_extracted_markdown: bool = False,
+        should_abort: Callable[[], bool] | None = None,
     ) -> IngestionResult:
         """Thực thi phần chung: cắt chunk -> tạo embedding -> lưu Markdown (nếu cần) -> upsert vào Qdrant."""
         if not extracted_documents:
@@ -133,8 +228,9 @@ class IngestionPipeline:
         doc_contents: dict[str, str] = {}
         for doc in extracted_documents:
             raw_doc_id = doc.metadata.get("document_id")
-            if raw_doc_id:
-                doc_contents[str(raw_doc_id)] = doc.content
+            if raw_doc_id is not None and str(raw_doc_id).strip():
+                safe_doc_id = self._validate_document_id(str(raw_doc_id))
+                doc_contents[safe_doc_id] = doc.content
 
         logger.info("Đang tạo embedding cho %d chunks...", len(chunks))
         texts = [self._build_embedding_text(c) for c in chunks]
@@ -158,6 +254,25 @@ class IngestionPipeline:
             }
             points.append(PointStruct(id=point_id, vector=vector, payload=payload))
 
+        if should_abort is not None and should_abort():
+            logger.info(
+                "Phiên nạp của tài liệu %s đã bị thay thế bởi thao tác mới hơn; hủy ghi Storage/Qdrant.",
+                list(doc_contents.keys()),
+            )
+            return IngestionResult(
+                total_files=total_files,
+                total_chunks=len(chunks),
+                successful_chunks=0,
+                failed_files=failed_files,
+                status="superseded",
+            )
+
+        if upload_extracted_markdown:
+            for doc_id, markdown_content in doc_contents.items():
+                extracted_key = self.build_extracted_markdown_key(doc_id)
+                self.storage_adapter.upload_text(extracted_key, markdown_content)
+                logger.info("Đã lưu bản Markdown chuẩn hóa lên Storage: %s", extracted_key)
+
         for doc_id in doc_contents:
             self._delete_existing_document_points(doc_id)
 
@@ -167,18 +282,23 @@ class IngestionPipeline:
             settings.QDRANT_COLLECTION,
         )
         batch_size = 100
-        for i in range(0, len(points), batch_size):
-            batch = points[i : i + batch_size]
-            self.qdrant_client.upsert(
-                collection_name=settings.QDRANT_COLLECTION,
-                points=batch,
-            )
-
-        if upload_extracted_markdown:
-            for doc_id, markdown_content in doc_contents.items():
-                extracted_key = self.build_extracted_markdown_key(doc_id)
-                self.storage_adapter.upload_text(extracted_key, markdown_content)
-                logger.info("Đã lưu bản Markdown chuẩn hóa lên Storage: %s", extracted_key)
+        try:
+            for i in range(0, len(points), batch_size):
+                batch = points[i : i + batch_size]
+                self.qdrant_client.upsert(
+                    collection_name=settings.QDRANT_COLLECTION,
+                    points=batch,
+                )
+        except Exception:
+            for doc_id in doc_contents:
+                with contextlib.suppress(Exception):
+                    self._delete_existing_document_points(doc_id)
+                if upload_extracted_markdown:
+                    with contextlib.suppress(Exception):
+                        self.storage_adapter.delete_file(
+                            self.build_extracted_markdown_key(doc_id)
+                        )
+            raise
 
         logger.info("Nạp thành công %d chunks vào Qdrant.", len(points))
         return IngestionResult(
@@ -236,6 +356,7 @@ class IngestionPipeline:
         metadata: dict[str, Any] | None = None,
         recreate_collection: bool = False,
         upload_extracted_markdown: bool = False,
+        should_abort: Callable[[], bool] | None = None,
     ) -> IngestionResult:
         """Nạp trực tiếp dữ liệu nhị phân (từ UploadFile hoặc Storage) vào Qdrant."""
         if not filename or not filename.strip():
@@ -258,6 +379,7 @@ class IngestionPipeline:
             total_files=1,
             failed_files=[],
             upload_extracted_markdown=upload_extracted_markdown,
+            should_abort=should_abort,
         )
 
     def ingest_from_storage(
@@ -267,25 +389,47 @@ class IngestionPipeline:
         filename: str,
         metadata: dict[str, Any] | None = None,
         recreate_collection: bool = False,
+        attempt_seq: int | None = None,
     ) -> IngestionResult:
         """Kéo file từ RustFS/S3 theo file_key, lưu bản Markdown chuẩn hóa và nạp vào Qdrant."""
-        if not document_id or not document_id.strip():
-            raise IngestionError("Thiếu document_id khi nạp tài liệu từ Storage.")
+        cleaned_doc_id = self._validate_document_id(document_id)
+        with self._get_document_lock(cleaned_doc_id):
+            if not self.is_current_attempt(cleaned_doc_id, attempt_seq):
+                logger.info(
+                    "Bỏ qua phiên nạp cũ (attempt_seq=%s) cho tài liệu '%s' vì đã có thao tác mới hơn.",
+                    attempt_seq,
+                    cleaned_doc_id,
+                )
+                return IngestionResult(total_files=1, status="superseded")
 
-        cleaned_doc_id = document_id.strip()
-        file_bytes = self.storage_adapter.download_file(file_key)
-        merged_metadata: dict[str, Any] = {
-            **(metadata or {}),
-            "document_id": cleaned_doc_id,
-            "storage_path": file_key,
-        }
-        return self.ingest_bytes(
-            file_bytes=file_bytes,
-            filename=filename,
-            metadata=merged_metadata,
-            recreate_collection=recreate_collection,
-            upload_extracted_markdown=True,
-        )
+            file_bytes = self.storage_adapter.download_file(file_key)
+            merged_metadata: dict[str, Any] = {
+                **(metadata or {}),
+                "document_id": cleaned_doc_id,
+                "storage_path": file_key,
+            }
+            result = self.ingest_bytes(
+                file_bytes=file_bytes,
+                filename=filename,
+                metadata=merged_metadata,
+                recreate_collection=recreate_collection,
+                upload_extracted_markdown=True,
+                should_abort=lambda: not self.is_current_attempt(
+                    cleaned_doc_id, attempt_seq
+                ),
+            )
+            if result.status == "superseded":
+                return result
+
+            if result.successful_chunks == 0:
+                with contextlib.suppress(Exception):
+                    if self.qdrant_client.collection_exists(settings.QDRANT_COLLECTION):
+                        self._delete_existing_document_points(cleaned_doc_id)
+                with contextlib.suppress(Exception):
+                    self.storage_adapter.delete_file(
+                        self.build_extracted_markdown_key(cleaned_doc_id)
+                    )
+            return result
 
 
 # Instance mặc định dùng trong toàn bộ ứng dụng

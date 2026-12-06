@@ -15,6 +15,7 @@ from app.schemas.response import (
 )
 from app.services.inference.prompts import build_rag_prompt
 from app.services.inference.query_analyzer import (
+    DEFAULT_NON_ACADEMIC_RESPONSE,
     QueryAnalyzer,
     extract_json_dict,
 )
@@ -221,9 +222,38 @@ class RAGGenerator:
         question: str,
         top_k: int = 5,
         history: list[ChatHistoryMessage] | None = None,
+        allowed_document_ids: list[str] | None = None,
     ) -> ChatResponse:
         """Thực hiện toàn bộ luồng Adaptive RAG: Analyze/Route/Rewrite -> Retrieve -> Prompt -> Generate -> Selective Citation."""
         request_start = time.perf_counter()
+        normalized_allowed_ids = VectorRetriever._normalize_allowed_document_ids(
+            allowed_document_ids
+        )
+
+        if normalized_allowed_ids is not None and len(normalized_allowed_ids) == 0:
+            cleaned_question = question.strip()
+            if not cleaned_question:
+                return ChatResponse(
+                    question=question,
+                    answer=DEFAULT_NON_ACADEMIC_RESPONSE,
+                    sources=[],
+                )
+            fast_reply = QueryAnalyzer._match_fast_path(cleaned_question)
+            if fast_reply is not None:
+                return ChatResponse(
+                    question=question,
+                    answer=fast_reply,
+                    sources=[],
+                )
+            logger.info(
+                "Danh sách allowed_document_ids rỗng; bỏ qua QueryAnalyzer/Qdrant cho câu hỏi: %r",
+                question,
+            )
+            return ChatResponse(
+                question=question,
+                answer=NO_CONTEXT_FALLBACK_ANSWER,
+                sources=[],
+            )
 
         # 1. Phân tích ý định câu hỏi, hỏi làm rõ nếu thiếu ngữ cảnh hoặc viết lại truy vấn độc lập
         analysis = self.query_analyzer.analyze(
@@ -262,11 +292,13 @@ class RAGGenerator:
                 queries=sub_queries,
                 top_k_per_query=top_k_per_query,
                 max_total_chunks=max_total_chunks,
+                allowed_document_ids=normalized_allowed_ids,
             )
         else:
             chunks = self.vector_retriever.retrieve(
                 query=standalone_query,
                 top_k=top_k,
+                allowed_document_ids=normalized_allowed_ids,
             )
         retrieve_ms = (time.perf_counter() - retrieve_start) * 1000
 

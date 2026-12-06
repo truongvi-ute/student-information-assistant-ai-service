@@ -7,7 +7,7 @@ Nhiệm vụ của bạn là giải đáp thắc mắc của sinh viên dựa tr
 
 QUY TẮC BẮT BUỘC:
 1. CHỈ sử dụng thông tin có trong phần [NGỮ CẢNH TÀI LIỆU] bên dưới để trả lời. Tuyệt đối KHÔNG tự suy đoán hay bịa đặt số liệu, mã môn học hay quy định.
-2. Trình bày câu trả lời rõ ràng, súc tích, đúng trọng tâm câu hỏi (có thể dùng Markdown như danh sách, in đậm, bảng biểu để dễ đọc), và nêu rõ tên tài liệu hoặc số trang (nếu có) khi trích dẫn.
+2. Trình bày câu trả lời tự nhiên, rõ ràng, súc tích, đúng trọng tâm câu hỏi (có thể dùng Markdown như danh sách, in đậm, bảng biểu để dễ đọc). TUYỆT ĐỐI KHÔNG chèn các thẻ/nhãn nội bộ như [Nguồn 1], [Nguồn 1, Nguồn 3] vào nội dung trường "answer" (hệ thống đã hiển thị danh sách nguồn riêng từ "used_source_indices"); nếu cần nhắc tài liệu trong câu trả lời, chỉ gọi tự nhiên bằng tên chương trình hoặc tên quy chế.
 3. Nếu [NGỮ CẢNH TÀI LIỆU] KHÔNG chứa thông tin để trả lời câu hỏi:
    - Trả lời lịch sự, thân thiện rằng hiện tại dữ liệu văn bản trên hệ thống chưa đề cập chi tiết nội dung này.
    - Nếu trong ngữ cảnh có thông tin liên quan gần đó thì giới thiệu ngắn gọn (chỉ khi thực sự có trong ngữ cảnh), đồng thời gợi ý sinh viên các chủ đề SIA đang hỗ trợ tốt (Chương trình đào tạo, danh mục môn học, số tín chỉ, chuẩn đầu ra, quy chế học vụ, điều kiện tốt nghiệp) hoặc khuyến nghị liên hệ Phòng Đào tạo / Cố vấn học tập để được hỗ trợ chính xác nhất.
@@ -134,7 +134,7 @@ def build_rag_prompt(
             f"{formatted_sub_queries}\n"
             "(Hãy đảm bảo giải đáp đầy đủ từng ý trên dựa trên [NGỮ CẢNH TÀI LIỆU]; "
             "nếu câu hỏi mang tính so sánh, nên trình bày rõ ràng theo từng mục hoặc bảng đối chiếu "
-            "và liệt kê đủ chỉ số [Nguồn i] của tất cả tài liệu đã dùng.)"
+            "và liệt kê đủ chỉ số của tất cả tài liệu đã dùng vào trường used_source_indices — không chèn [Nguồn i] vào nội dung answer.)"
         )
 
     sections.append(f"[CÂU HỎI CỦA SINH VIÊN]\n{question}")

@@ -1,3 +1,5 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import pytest
@@ -144,3 +146,64 @@ def test_call_embed_retries_on_429_with_fixed_minute_wait():
     assert len(vectors) == 1
     assert mock_embed.call_count == 2
     mock_sleep.assert_called_once_with(61.0)
+
+
+def test_embedding_service_rate_window_is_thread_safe():
+    """Kiểm tra cửa sổ RPM/TPM của EmbeddingService an toàn khi nhiều luồng gọi đồng thời."""
+    mock_vector = [0.07] * settings.QDRANT_VECTOR_SIZE
+    service = EmbeddingService(rpm_limit=4, tpm_limit=10000)
+
+    def _fake_embed(**kwargs):
+        return {"embedding": [mock_vector] * len(kwargs["content"])}
+
+    with (
+        patch("app.services.embedding.genai.embed_content", side_effect=_fake_embed),
+        patch("app.services.embedding.time.sleep") as mock_sleep,
+        ThreadPoolExecutor(max_workers=4) as executor,
+    ):
+        futures = [
+            executor.submit(service.embed_texts, [f"t-{i}-1", f"t-{i}-2"], 2)
+            for i in range(4)
+        ]
+        results = [future.result() for future in futures]
+
+    assert all(len(batch) == 2 for batch in results)
+    assert mock_sleep.call_count == 1
+    assert 0 < service._window_count <= service.rpm_limit
+
+
+def test_embed_query_does_not_block_while_embed_texts_waits_for_rate_window():
+    """embed_query() không được bị chặn khi luồng nạp nền đang giữ _rate_lock ngủ chờ cửa sổ RPM."""
+    mock_vector = [0.08] * settings.QDRANT_VECTOR_SIZE
+    service = EmbeddingService(rpm_limit=2)
+    entered_sleep = threading.Event()
+    release_sleep = threading.Event()
+
+    def _fake_embed(**kwargs):
+        content = kwargs["content"]
+        if isinstance(content, list):
+            return {"embedding": [mock_vector] * len(content)}
+        return {"embedding": mock_vector}
+
+    def _blocking_sleep(_seconds: float) -> None:
+        entered_sleep.set()
+        assert release_sleep.wait(timeout=2.0)
+
+    with (
+        patch("app.services.embedding.genai.configure"),
+        patch("app.services.embedding.genai.embed_content", side_effect=_fake_embed),
+        patch("app.services.embedding.time.sleep", side_effect=_blocking_sleep),
+        ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        ingest_future = executor.submit(service.embed_texts, ["c1", "c2", "c3"], 2)
+        assert entered_sleep.wait(timeout=2.0)
+
+        query_future = executor.submit(service.embed_query, "Điều kiện tốt nghiệp?")
+        query_vector = query_future.result(timeout=0.5)
+        assert len(query_vector) == settings.QDRANT_VECTOR_SIZE
+
+        release_sleep.set()
+        ingest_vectors = ingest_future.result(timeout=2.0)
+
+    assert len(ingest_vectors) == 3
+

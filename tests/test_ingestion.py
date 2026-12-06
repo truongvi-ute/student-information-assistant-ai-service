@@ -4,11 +4,16 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import docx
+import httpx
 import pytest
 from fastapi import UploadFile
 from fastapi.testclient import TestClient
+from qdrant_client.http.models import PayloadSchemaType
 
 from app.api.v1.routers.documents import _run_storage_ingestion_task, ingest_document
+from app.core.config import settings
+from app.core.exceptions import IngestionError, VectorDBError
+from app.db.qdrant import init_collection
 from app.main import app
 from app.schemas.document import Chunk, IngestFromStorageRequest, IngestionResult
 from app.services.ingestion.pipeline import IngestionPipeline
@@ -307,3 +312,380 @@ def test_build_embedding_text_truncates_to_100_chars_and_strips_uuid_filename():
         embedded_fallback
         == "[Tài liệu: QD-BanhanhCTDT-Kythuatdulieu-2026.pdf]\nBảng điều kiện tốt nghiệp."
     )
+
+
+def test_init_collection_creates_document_id_payload_index():
+    """Kiểm tra init_collection luôn tạo payload index KEYWORD cho trường document_id."""
+    mock_client = MagicMock()
+    mock_client.collection_exists.return_value = False
+
+    init_collection(mock_client)
+
+    mock_client.create_collection.assert_called_once()
+    mock_client.create_payload_index.assert_called_once_with(
+        collection_name=settings.QDRANT_COLLECTION,
+        field_name="document_id",
+        field_schema=PayloadSchemaType.KEYWORD,
+    )
+
+
+def test_pipeline_delete_document_removes_vectors_and_markdown_idempotently():
+    """Kiểm tra delete_document xóa vector Qdrant, dọn best-effort Markdown và xử lý idempotent/lỗi."""
+    mock_qdrant = MagicMock()
+    mock_qdrant.collection_exists.return_value = True
+    mock_storage = MagicMock()
+
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant):
+        pipeline = IngestionPipeline(embed_service=MagicMock(), storage=mock_storage)
+
+    pipeline.delete_document("  doc-archive-1  ")
+    mock_qdrant.delete.assert_called_once()
+    assert mock_qdrant.delete.call_args.kwargs["wait"] is True
+    mock_storage.delete_file.assert_called_once_with("extracted/doc-archive-1.md")
+
+    # Collection chưa tồn tại -> idempotent no-op cho Qdrant, vẫn dọn best-effort Storage
+    mock_qdrant.reset_mock()
+    mock_storage.reset_mock()
+    mock_qdrant.collection_exists.return_value = False
+    mock_storage.delete_file.side_effect = RuntimeError("RustFS busy")
+
+    pipeline.delete_document("doc-missing")
+    mock_qdrant.delete.assert_not_called()
+    mock_storage.delete_file.assert_called_once_with("extracted/doc-missing.md")
+
+    # Lỗi Qdrant -> ném VectorDBError
+    mock_qdrant.collection_exists.return_value = True
+    mock_qdrant.delete.side_effect = RuntimeError("Qdrant down")
+    with pytest.raises(VectorDBError):
+        pipeline.delete_document("doc-err")
+
+
+def test_delete_document_endpoint_returns_deleted_and_handles_errors():
+    """Kiểm tra DELETE /v1/documents/{document_id} trả 200, 400 nếu rỗng và 502 khi lỗi Qdrant."""
+    client = TestClient(app)
+
+    with patch("app.api.v1.routers.documents.ingestion_pipeline.delete_document") as mock_del:
+        res_ok = client.delete("/v1/documents/doc-archive-1")
+
+    assert res_ok.status_code == 200
+    assert res_ok.json()["status"] == "deleted"
+    assert res_ok.json()["document_id"] == "doc-archive-1"
+    mock_del.assert_called_once_with("doc-archive-1")
+
+    res_blank = client.delete("/v1/documents/%20%20")
+    assert res_blank.status_code == 400
+
+    with patch(
+        "app.api.v1.routers.documents.ingestion_pipeline.delete_document",
+        side_effect=VectorDBError("Qdrant unreachable"),
+    ):
+        res_err = client.delete("/v1/documents/doc-err")
+
+    assert res_err.status_code == 502
+
+
+def test_pipeline_uploads_markdown_before_qdrant_upsert_and_skips_upsert_on_storage_failure():
+    """Kiểm tra lưu Markdown lên RustFS trước khi xóa/upsert Qdrant để tránh vector mồ côi."""
+    docx_bytes = _create_docx_bytes("Quy định chuẩn đầu ra ngoại ngữ.")
+    events: list[str] = []
+
+    mock_storage = MagicMock()
+    mock_storage.download_file.return_value = docx_bytes
+    mock_storage.upload_text.side_effect = lambda *_args, **_kwargs: events.append("upload_text")
+
+    mock_embedding = MagicMock()
+    mock_embedding.embed_texts.return_value = [[0.4] * 768]
+
+    mock_qdrant = MagicMock()
+    mock_qdrant.delete.side_effect = lambda **_kwargs: events.append("qdrant_delete")
+    mock_qdrant.upsert.side_effect = lambda **_kwargs: events.append("qdrant_upsert")
+
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant):
+        pipeline = IngestionPipeline(embed_service=mock_embedding, storage=mock_storage)
+
+    with patch("app.services.ingestion.pipeline.init_collection"):
+        result = pipeline.ingest_from_storage(
+            document_id="doc-order",
+            file_key="documents/doc-order.docx",
+            filename="order.docx",
+        )
+
+    assert result.status == "success"
+    assert events == ["upload_text", "qdrant_delete", "qdrant_upsert"]
+
+    mock_storage_err = MagicMock()
+    mock_storage_err.download_file.return_value = docx_bytes
+    mock_storage_err.upload_text.side_effect = RuntimeError("RustFS upload failed")
+    mock_qdrant_err = MagicMock()
+
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant_err):
+        err_pipeline = IngestionPipeline(embed_service=mock_embedding, storage=mock_storage_err)
+
+    with (
+        patch("app.services.ingestion.pipeline.init_collection"),
+        pytest.raises(RuntimeError, match="RustFS upload failed"),
+    ):
+        err_pipeline.ingest_from_storage(
+            document_id="doc-fail",
+            file_key="documents/doc-fail.docx",
+            filename="fail.docx",
+        )
+
+    mock_qdrant_err.delete.assert_not_called()
+    mock_qdrant_err.upsert.assert_not_called()
+
+
+def test_pipeline_ingest_from_storage_cleans_old_points_when_empty():
+    """Khi retry nạp lại từ Storage nhưng tài liệu rỗng, phải dọn sạch points cũ của document_id."""
+    mock_storage = MagicMock()
+    mock_storage.download_file.return_value = b""
+
+    mock_embedding = MagicMock()
+    mock_qdrant = MagicMock()
+    mock_qdrant.collection_exists.return_value = True
+
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant):
+        pipeline = IngestionPipeline(embed_service=mock_embedding, storage=mock_storage)
+
+    with patch("app.services.ingestion.pipeline.init_collection"):
+        result = pipeline.ingest_from_storage(
+            document_id="doc-empty",
+            file_key="documents/doc-empty.txt",
+            filename="empty.txt",
+        )
+
+    assert result.status == "empty"
+    assert result.successful_chunks == 0
+    mock_qdrant.delete.assert_called_once()
+    mock_storage.delete_file.assert_called_once_with("extracted/doc-empty.md")
+    mock_qdrant.upsert.assert_not_called()
+
+
+def test_run_storage_ingestion_task_preserves_attempt_id_and_retries_transient_callback_error():
+    """Kiểm tra callback giữ nguyên ?attemptId=..., retry lỗi tạm thời và không retry lỗi 4xx."""
+    callback_url = "http://localhost:8080/api/internal/documents/doc-retry/rag-status?attemptId=attempt-123"
+    payload = IngestFromStorageRequest(
+        document_id="doc-retry",
+        file_key="documents/doc-retry.pdf",
+        filename="quy_che.pdf",
+        callback_url=callback_url,
+    )
+    req = httpx.Request("POST", callback_url)
+    resp_503 = httpx.Response(503, request=req)
+    resp_401 = httpx.Response(401, request=req)
+
+    with (
+        patch(
+            "app.api.v1.routers.documents.ingestion_pipeline.ingest_from_storage",
+            return_value=IngestionResult(
+                total_files=1,
+                total_chunks=2,
+                successful_chunks=2,
+                failed_files=[],
+                status="success",
+            ),
+        ),
+        patch(
+            "app.api.v1.routers.documents.httpx.post",
+            side_effect=[
+                httpx.ConnectError("Connection reset", request=req),
+                httpx.HTTPStatusError("503", request=req, response=resp_503),
+                MagicMock(),
+            ],
+        ) as mock_post,
+        patch("app.api.v1.routers.documents.time.sleep") as mock_sleep,
+    ):
+        _run_storage_ingestion_task(payload)
+
+    assert mock_post.call_count == 3
+    assert mock_sleep.call_count == 2
+    assert mock_post.call_args.args[0] == callback_url
+    assert mock_post.call_args.kwargs["json"]["status"] == "READY"
+
+    with (
+        patch(
+            "app.api.v1.routers.documents.ingestion_pipeline.ingest_from_storage",
+            return_value=IngestionResult(
+                total_files=1,
+                total_chunks=2,
+                successful_chunks=2,
+                failed_files=[],
+                status="success",
+            ),
+        ),
+        patch(
+            "app.api.v1.routers.documents.httpx.post",
+            side_effect=httpx.HTTPStatusError("401", request=req, response=resp_401),
+        ) as mock_post_401,
+        patch("app.api.v1.routers.documents.time.sleep") as mock_sleep_401,
+    ):
+        _run_storage_ingestion_task(payload)
+
+    assert mock_post_401.call_count == 1
+    mock_sleep_401.assert_not_called()
+
+    resp_429 = httpx.Response(429, request=req)
+    with (
+        patch(
+            "app.api.v1.routers.documents.ingestion_pipeline.ingest_from_storage",
+            return_value=IngestionResult(
+                total_files=1,
+                total_chunks=1,
+                successful_chunks=1,
+                failed_files=[],
+                status="success",
+            ),
+        ),
+        patch(
+            "app.api.v1.routers.documents.httpx.post",
+            side_effect=[
+                httpx.HTTPStatusError("429", request=req, response=resp_429),
+                MagicMock(),
+            ],
+        ) as mock_post_429,
+        patch("app.api.v1.routers.documents.time.sleep") as mock_sleep_429,
+    ):
+        _run_storage_ingestion_task(payload)
+
+    assert mock_post_429.call_count == 2
+    mock_sleep_429.assert_called_once()
+
+
+def test_document_id_validation_blocks_path_traversal_across_endpoints_and_pipeline():
+    """Chặn document_id chứa ký tự path traversal (.., /, \\) ở cả schema, router và pipeline."""
+    client = TestClient(app)
+
+    bad_ingest = client.post(
+        "/v1/documents/ingest-from-storage",
+        json={
+            "document_id": "../other-bucket/secret",
+            "file_key": "documents/doc.pdf",
+            "filename": "doc.pdf",
+        },
+    )
+    assert bad_ingest.status_code == 422
+
+    for unsafe_id in ("..%5Csecret", "foo..bar", ".hidden", "doc."):
+        res_del = client.delete(f"/v1/documents/{unsafe_id}")
+        assert res_del.status_code == 400
+
+    mock_qdrant = MagicMock()
+    mock_storage = MagicMock()
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant):
+        pipeline = IngestionPipeline(embed_service=MagicMock(), storage=mock_storage)
+
+    for unsafe_raw in ("../secret", "folder/doc", "folder\\doc", "..", "   "):
+        with pytest.raises(IngestionError):
+            pipeline.delete_document(unsafe_raw)
+        with pytest.raises(IngestionError):
+            pipeline.ingest_from_storage(
+                document_id=unsafe_raw,
+                file_key="documents/doc.pdf",
+                filename="doc.pdf",
+            )
+
+
+def test_pipeline_rolls_back_qdrant_and_extracted_markdown_on_upsert_failure():
+    """Nếu upsert Qdrant lỗi giữa chừng, phải dọn cả points dở dang lẫn file Markdown vừa upload."""
+    docx_bytes = _create_docx_bytes("Nội dung kiểm thử rollback khi Qdrant lỗi.")
+    mock_storage = MagicMock()
+    mock_storage.download_file.return_value = docx_bytes
+
+    mock_chunker = MagicMock()
+    mock_chunker.split_documents.return_value = [
+        Chunk(
+            content=f"Đoạn {idx}",
+            chunk_index=idx,
+            metadata={"document_id": "doc-rb", "filename": "rb.docx"},
+        )
+        for idx in range(120)
+    ]
+    mock_embedding = MagicMock()
+    mock_embedding.embed_texts.return_value = [[0.1] * 768 for _ in range(120)]
+
+    mock_qdrant = MagicMock()
+    mock_qdrant.upsert.side_effect = [None, RuntimeError("Qdrant batch 2 failed")]
+
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant):
+        pipeline = IngestionPipeline(
+            chunker=mock_chunker,
+            embed_service=mock_embedding,
+            storage=mock_storage,
+        )
+
+    with (
+        patch("app.services.ingestion.pipeline.init_collection"),
+        pytest.raises(RuntimeError, match="Qdrant batch 2 failed"),
+    ):
+        pipeline.ingest_from_storage(
+            document_id="doc-rb",
+            file_key="documents/doc-rb.docx",
+            filename="rb.docx",
+        )
+
+    mock_storage.upload_text.assert_called_once()
+    # Xóa 1 lần trước khi upsert + 1 lần rollback khi batch 2 thất bại
+    assert mock_qdrant.delete.call_count == 2
+    mock_storage.delete_file.assert_called_once_with("extracted/doc-rb.md")
+
+
+def test_superseded_ingestion_attempt_aborts_before_writing_and_skips_callback():
+    """Phiên nạp cũ bị thay thế bởi retry hoặc delete_document không được ghi Qdrant/Storage hay gửi callback."""
+    docx_bytes = _create_docx_bytes("Nội dung của phiên nạp cũ.")
+    mock_storage = MagicMock()
+    mock_storage.download_file.return_value = docx_bytes
+    mock_qdrant = MagicMock()
+    mock_qdrant.collection_exists.return_value = True
+    mock_embedding = MagicMock()
+
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant):
+        pipeline = IngestionPipeline(embed_service=mock_embedding, storage=mock_storage)
+
+    seq1 = pipeline.register_document_attempt("doc-race")
+
+    def _embed_while_superseded(_texts: list[str]) -> list[list[float]]:
+        # Giả lập có yêu cầu retry mới đến trong lúc luồng cũ đang chờ tạo embedding
+        pipeline.register_document_attempt("doc-race")
+        return [[0.2] * 768]
+
+    mock_embedding.embed_texts.side_effect = _embed_while_superseded
+
+    with patch("app.services.ingestion.pipeline.init_collection"):
+        result = pipeline.ingest_from_storage(
+            document_id="doc-race",
+            file_key="documents/doc-race.docx",
+            filename="race.docx",
+            attempt_seq=seq1,
+        )
+
+    assert result.status == "superseded"
+    assert result.successful_chunks == 0
+    mock_storage.upload_text.assert_not_called()
+    mock_qdrant.delete.assert_not_called()
+    mock_qdrant.upsert.assert_not_called()
+    mock_storage.delete_file.assert_not_called()
+
+    # Trường hợp tài liệu bị ARCHIVED (delete_document) trước khi background task cũ kịp chạy
+    mock_storage.reset_mock()
+    mock_qdrant.reset_mock()
+    seq_before_archive = pipeline.register_document_attempt("doc-archived")
+    pipeline.delete_document("doc-archived")
+    mock_storage.reset_mock()
+    mock_qdrant.reset_mock()
+
+    payload = IngestFromStorageRequest(
+        document_id="doc-archived",
+        file_key="documents/doc-archived.docx",
+        filename="archived.docx",
+        callback_url="http://localhost:8080/api/internal/documents/doc-archived/rag-status?attemptId=old",
+    )
+    with (
+        patch("app.api.v1.routers.documents.ingestion_pipeline", pipeline),
+        patch("app.api.v1.routers.documents.httpx.post") as mock_post,
+    ):
+        _run_storage_ingestion_task(payload, attempt_seq=seq_before_archive)
+
+    mock_storage.download_file.assert_not_called()
+    mock_qdrant.upsert.assert_not_called()
+    mock_post.assert_not_called()
+
