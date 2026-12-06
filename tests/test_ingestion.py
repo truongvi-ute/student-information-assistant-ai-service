@@ -797,3 +797,34 @@ def test_ingest_from_storage_serializes_concurrent_documents():
     assert result1.status == "success"
     assert result2.status == "success"
 
+
+def test_ingest_from_storage_logs_stage_timings(caplog):
+    """Kiểm tra pipeline ghi log tiến độ gọn cho từng chặng download -> convert -> chunk -> embed -> upsert."""
+    mock_storage = MagicMock()
+    mock_storage.download_file.return_value = "Nội dung quy chế đào tạo.".encode()
+    mock_qdrant = MagicMock()
+    mock_qdrant.collection_exists.return_value = True
+    mock_embedding = MagicMock()
+    mock_embedding.embed_texts.return_value = [[0.1] * 768]
+
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant):
+        pipeline = IngestionPipeline(embed_service=mock_embedding, storage=mock_storage)
+
+    with (
+        caplog.at_level("INFO", logger=settings.APP_NAME),
+        patch("app.services.ingestion.pipeline.init_collection"),
+    ):
+        result = pipeline.ingest_from_storage(
+            document_id="doc-log-1",
+            file_key="documents/doc-log-1.txt",
+            filename="log.txt",
+        )
+
+    assert result.status == "success"
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "[Ingest doc=doc-log-1] Tải 'documents/doc-log-1.txt'" in messages
+    assert "Trích xuất Markdown cho 'log.txt'" in messages
+    assert "Đã tách 1 chunks trong" in messages
+    assert "Hoàn tất tạo embedding cho 1 chunks trong" in messages
+    assert "[Ingest doc=doc-log-1] Hoàn tất nạp 'log.txt' (status=success, chunks=1/1)" in messages
+

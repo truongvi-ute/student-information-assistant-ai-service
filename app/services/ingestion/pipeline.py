@@ -1,6 +1,7 @@
 import contextlib
 import re
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -217,6 +218,7 @@ class IngestionPipeline:
                 status="empty",
             )
 
+        chunk_start = time.perf_counter()
         chunks = self.text_chunker.split_documents(extracted_documents)
         if not chunks:
             logger.warning("Không tạo được chunk nào từ các tài liệu.")
@@ -225,6 +227,11 @@ class IngestionPipeline:
                 failed_files=failed_files,
                 status="no_chunks",
             )
+        logger.info(
+            "Đã tách %d chunks trong %.2fs.",
+            len(chunks),
+            time.perf_counter() - chunk_start,
+        )
 
         doc_contents: dict[str, str] = {}
         for doc in extracted_documents:
@@ -234,6 +241,7 @@ class IngestionPipeline:
                 doc_contents[safe_doc_id] = doc.content
 
         logger.info("Đang tạo embedding cho %d chunks...", len(chunks))
+        embed_start = time.perf_counter()
         texts = [self._build_embedding_text(c) for c in chunks]
         if should_abort is not None:
             embeddings = self.embedding_service.embed_texts(
@@ -254,6 +262,11 @@ class IngestionPipeline:
                 failed_files=failed_files,
                 status="superseded",
             )
+        logger.info(
+            "Hoàn tất tạo embedding cho %d chunks trong %.2fs.",
+            len(chunks),
+            time.perf_counter() - embed_start,
+        )
 
         points: list[PointStruct] = []
         for chunk, vector in zip(chunks, embeddings, strict=True):
@@ -287,6 +300,7 @@ class IngestionPipeline:
             len(points),
             settings.QDRANT_COLLECTION,
         )
+        upsert_start = time.perf_counter()
         batch_size = 100
         try:
             for i in range(0, len(points), batch_size):
@@ -306,7 +320,11 @@ class IngestionPipeline:
                         )
             raise
 
-        logger.info("Nạp thành công %d chunks vào Qdrant.", len(points))
+        logger.info(
+            "Nạp thành công %d chunks vào Qdrant trong %.2fs.",
+            len(points),
+            time.perf_counter() - upsert_start,
+        )
         return IngestionResult(
             total_files=total_files,
             total_chunks=len(chunks),
@@ -370,6 +388,7 @@ class IngestionPipeline:
 
         init_collection(self.qdrant_client, recreate=recreate_collection)
 
+        convert_start = time.perf_counter()
         try:
             loaded_docs = self.document_loader.load_bytes(
                 file_bytes=file_bytes,
@@ -379,6 +398,14 @@ class IngestionPipeline:
         except Exception as e:
             logger.error("Lỗi khi nạp file từ bytes '%s': %s", filename, str(e))
             raise IngestionError(f"Không thể nạp file '{filename}': {e}") from e
+
+        extracted_chars = sum(len(doc.content) for doc in loaded_docs)
+        logger.info(
+            "Trích xuất Markdown cho '%s': %d ký tự trong %.2fs.",
+            filename,
+            extracted_chars,
+            time.perf_counter() - convert_start,
+        )
 
         return self._index_documents(
             extracted_documents=loaded_docs,
@@ -417,7 +444,16 @@ class IngestionPipeline:
                 return IngestionResult(total_files=1, status="superseded")
 
             with self._get_document_lock(cleaned_doc_id):
+                total_start = time.perf_counter()
+                download_start = time.perf_counter()
                 file_bytes = self.storage_adapter.download_file(file_key)
+                logger.info(
+                    "[Ingest doc=%s] Tải '%s' (%d bytes) trong %.2fs.",
+                    cleaned_doc_id,
+                    file_key,
+                    len(file_bytes),
+                    time.perf_counter() - download_start,
+                )
                 merged_metadata: dict[str, Any] = {
                     **(metadata or {}),
                     "document_id": cleaned_doc_id,
@@ -434,6 +470,12 @@ class IngestionPipeline:
                     ),
                 )
                 if result.status == "superseded":
+                    logger.info(
+                        "[Ingest doc=%s] Dừng phiên nạp '%s' (status=superseded) sau %.2fs.",
+                        cleaned_doc_id,
+                        filename,
+                        time.perf_counter() - total_start,
+                    )
                     return result
 
                 if result.successful_chunks == 0:
@@ -444,6 +486,15 @@ class IngestionPipeline:
                         self.storage_adapter.delete_file(
                             self.build_extracted_markdown_key(cleaned_doc_id)
                         )
+                logger.info(
+                    "[Ingest doc=%s] Hoàn tất nạp '%s' (status=%s, chunks=%d/%d) trong %.2fs.",
+                    cleaned_doc_id,
+                    filename,
+                    result.status,
+                    result.successful_chunks,
+                    result.total_chunks,
+                    time.perf_counter() - total_start,
+                )
                 return result
 
 
