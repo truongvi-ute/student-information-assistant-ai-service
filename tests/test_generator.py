@@ -11,7 +11,10 @@ from app.schemas.request import ChatHistoryMessage
 from app.schemas.response import ChatResponse, RetrievedChunk
 from app.services.inference.generator import NO_CONTEXT_FALLBACK_ANSWER, RAGGenerator
 from app.services.inference.prompts import format_chat_history
-from app.services.inference.query_analyzer import QueryAnalysisResult
+from app.services.inference.query_analyzer import (
+    DEFAULT_GREETING_RESPONSE,
+    QueryAnalysisResult,
+)
 
 
 def _make_passthrough_analyzer(standalone_query: str | None = None) -> MagicMock:
@@ -336,6 +339,7 @@ def test_generator_uses_rewritten_standalone_query_and_passes_history():
     mock_retriever.retrieve.assert_called_once_with(
         query=rewritten,
         top_k=4,
+        allowed_document_ids=None,
     )
     sent_prompt = mock_model.generate_content.call_args.args[0]
     assert "[LỊCH SỬ HỘI THOẠI GẦN ĐÂY]" in sent_prompt
@@ -503,6 +507,7 @@ def test_generator_orchestrates_multi_query_retrieval_for_comparison():
         queries=sub_queries,
         top_k_per_query=3,
         max_total_chunks=6,
+        allowed_document_ids=None,
     )
     sent_prompt = mock_model.generate_content.call_args.args[0]
     assert "[CÁC NỘI DUNG CẦN ĐỐI CHIẾU / TỔNG HỢP]" in sent_prompt
@@ -542,11 +547,118 @@ def test_generator_uses_single_retrieve_when_only_one_sub_query():
     mock_retriever.retrieve.assert_called_once_with(
         query="Ngành Kỹ thuật dữ liệu học mấy năm?",
         top_k=5,
+        allowed_document_ids=None,
     )
     mock_retriever.retrieve_multi_queries.assert_not_called()
     sent_prompt = mock_model.generate_content.call_args.args[0]
     assert "[CÁC NỘI DUNG CẦN ĐỐI CHIẾU / TỔNG HỢP]" not in sent_prompt
     assert len(response.sources) == 1
+
+
+def test_generator_forwards_allowed_document_ids_and_returns_fallback_when_empty():
+    """RAGGenerator truyền allowed_document_ids sang retriever và ngắt sớm không gọi LLM khi danh sách rỗng."""
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = []
+    mock_analyzer = _make_passthrough_analyzer()
+    generator = RAGGenerator(
+        retriever=mock_retriever,
+        query_analyzer=mock_analyzer,
+    )
+    mock_model = MagicMock()
+    generator._model = mock_model
+
+    response_filtered = generator.answer_question(
+        question="Quy chế đào tạo?",
+        top_k=5,
+        allowed_document_ids=[" doc-active-1 ", "doc-active-1"],
+    )
+    assert response_filtered.answer == NO_CONTEXT_FALLBACK_ANSWER
+    mock_analyzer.analyze.assert_called_once()
+    mock_retriever.retrieve.assert_called_once_with(
+        query="Quy chế đào tạo?",
+        top_k=5,
+        allowed_document_ids=["doc-active-1"],
+    )
+
+    mock_analyzer.reset_mock()
+    mock_retriever.reset_mock()
+
+    response_empty = generator.answer_question(
+        question="Ngành này học mấy năm?",
+        top_k=5,
+        allowed_document_ids=[],
+    )
+    assert response_empty.answer == NO_CONTEXT_FALLBACK_ANSWER
+    assert response_empty.sources == []
+    mock_analyzer.analyze.assert_not_called()
+    mock_retriever.retrieve.assert_not_called()
+    mock_model.generate_content.assert_not_called()
+
+    response_greeting = generator.answer_question(
+        question="Xin chào!",
+        top_k=5,
+        allowed_document_ids=[],
+    )
+    assert response_greeting.answer == DEFAULT_GREETING_RESPONSE
+    assert response_greeting.sources == []
+    mock_analyzer.analyze.assert_not_called()
+    mock_retriever.retrieve.assert_not_called()
+
+
+def test_api_chat_and_search_forward_allowed_document_ids():
+    """Kiểm tra /v1/chat và /v1/search phân biệt rõ [] với None và truyền allowed_document_ids."""
+    client = TestClient(app)
+    expected_response = ChatResponse(
+        question="Quy chế?",
+        answer="Không tìm thấy thông tin.",
+        sources=[],
+    )
+
+    with patch(
+        "app.api.v1.routers.chat.rag_generator.answer_question",
+        return_value=expected_response,
+    ) as mock_answer:
+        res_non_empty = client.post(
+            "/v1/chat",
+            json={
+                "question": "Quy chế?",
+                "top_k": 5,
+                "allowed_document_ids": [" doc-1 ", "doc-1", "  "],
+            },
+        )
+        res_empty = client.post(
+            "/v1/chat",
+            json={
+                "question": "Quy chế?",
+                "top_k": 5,
+                "allowed_document_ids": [],
+            },
+        )
+
+    assert res_non_empty.status_code == 200
+    assert res_empty.status_code == 200
+    assert mock_answer.call_args_list[0].kwargs["allowed_document_ids"] == ["doc-1"]
+    assert mock_answer.call_args_list[1].kwargs["allowed_document_ids"] == []
+
+    with patch(
+        "app.api.v1.routers.chat.vector_retriever.retrieve",
+        return_value=[],
+    ) as mock_search:
+        res_search = client.post(
+            "/v1/search",
+            json={
+                "query": "Quy chế?",
+                "top_k": 3,
+                "allowed_document_ids": ["doc-active"],
+            },
+        )
+
+    assert res_search.status_code == 200
+    mock_search.assert_called_once_with(
+        query="Quy chế?",
+        top_k=3,
+        allowed_document_ids=["doc-active"],
+    )
 
 
 

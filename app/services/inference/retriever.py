@@ -1,4 +1,7 @@
+from typing import Any
+
 from qdrant_client import QdrantClient
+from qdrant_client.http.models import FieldCondition, Filter, MatchAny
 
 from app.core.config import settings
 from app.core.exceptions import RetrievalError
@@ -26,15 +29,36 @@ class VectorRetriever:
             return self._custom_client
         return get_qdrant_client()
 
+    @staticmethod
+    def _normalize_allowed_document_ids(
+        allowed_document_ids: list[str] | None,
+    ) -> list[str] | None:
+        """Chuẩn hóa danh sách document_id được phép truy xuất; None = không lọc."""
+        if allowed_document_ids is None:
+            return None
+        return list(
+            dict.fromkeys(
+                cleaned
+                for doc_id in allowed_document_ids
+                if doc_id is not None and (cleaned := str(doc_id).strip())
+            )
+        )
+
     def retrieve(
         self,
         query: str,
         top_k: int = 5,
         score_threshold: float | None = None,
+        allowed_document_ids: list[str] | None = None,
     ) -> list[RetrievedChunk]:
         """Tìm top_k đoạn văn bản có ngữ nghĩa gần nhất với câu truy vấn."""
         cleaned_query = query.strip()
         if not cleaned_query:
+            return []
+
+        normalized_allowed_ids = self._normalize_allowed_document_ids(allowed_document_ids)
+        if normalized_allowed_ids is not None and len(normalized_allowed_ids) == 0:
+            logger.info("Danh sách allowed_document_ids rỗng; bỏ qua truy xuất Qdrant.")
             return []
 
         try:
@@ -52,13 +76,23 @@ class VectorRetriever:
                 if score_threshold is None
                 else score_threshold
             )
-            response = self.client.query_points(
-                collection_name=self.collection_name,
-                query=query_vector,
-                limit=top_k,
-                score_threshold=effective_threshold,
-                with_payload=True,
-            )
+            query_kwargs: dict[str, Any] = {
+                "collection_name": self.collection_name,
+                "query": query_vector,
+                "limit": top_k,
+                "score_threshold": effective_threshold,
+                "with_payload": True,
+            }
+            if normalized_allowed_ids is not None:
+                query_kwargs["query_filter"] = Filter(
+                    must=[
+                        FieldCondition(
+                            key="document_id",
+                            match=MatchAny(any=normalized_allowed_ids),
+                        )
+                    ]
+                )
+            response = self.client.query_points(**query_kwargs)
 
             # 4. Chuyển đổi kết quả ScoredPoint sang schema RetrievedChunk
             chunks: list[RetrievedChunk] = []
@@ -100,10 +134,16 @@ class VectorRetriever:
         top_k_per_query: int = 4,
         max_total_chunks: int = 8,
         score_threshold: float | None = None,
+        allowed_document_ids: list[str] | None = None,
     ) -> list[RetrievedChunk]:
         """Truy xuất Qdrant cho danh sách các câu truy vấn con, gộp cân bằng theo vòng (round-robin) và khử trùng lặp."""
         cleaned_queries = [q.strip() for q in queries if q and q.strip()]
         if not cleaned_queries:
+            return []
+
+        normalized_allowed_ids = self._normalize_allowed_document_ids(allowed_document_ids)
+        if normalized_allowed_ids is not None and len(normalized_allowed_ids) == 0:
+            logger.info("Danh sách allowed_document_ids rỗng; bỏ qua truy xuất đa truy vấn.")
             return []
 
         if len(cleaned_queries) == 1:
@@ -111,6 +151,7 @@ class VectorRetriever:
                 query=cleaned_queries[0],
                 top_k=top_k_per_query,
                 score_threshold=score_threshold,
+                allowed_document_ids=normalized_allowed_ids,
             )
 
         per_query_results: list[list[RetrievedChunk]] = []
@@ -119,6 +160,7 @@ class VectorRetriever:
                 query=sub_query,
                 top_k=top_k_per_query,
                 score_threshold=score_threshold,
+                allowed_document_ids=normalized_allowed_ids,
             )
             per_query_results.append(sub_chunks)
 

@@ -21,6 +21,7 @@ async def search_documents(payload: SearchRequest):
         chunks = vector_retriever.retrieve(
             query=payload.query,
             top_k=payload.top_k,
+            allowed_document_ids=payload.allowed_document_ids,
         )
         return SearchResponse(
             query=payload.query,
@@ -39,6 +40,7 @@ async def chat_with_rag(payload: ChatRequest):
             question=payload.question,
             top_k=payload.top_k,
             history=payload.history,
+            allowed_document_ids=payload.allowed_document_ids,
         )
     except LLMTimeoutError as e:
         raise HTTPException(status_code=504, detail=e.message) from e

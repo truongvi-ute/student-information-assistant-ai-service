@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+from qdrant_client.http.models import MatchAny
+
 from app.core.config import settings
 from app.services.inference.retriever import VectorRetriever
 
@@ -168,4 +170,75 @@ def test_retrieve_multi_queries_handles_empty_and_single_query():
     assert single_results[0].id == "p-1"
     assert mock_client.query_points.call_count == 1
     assert mock_client.query_points.call_args.kwargs["limit"] == 2
+
+
+def test_retriever_filters_by_allowed_document_ids():
+    """Khi có allowed_document_ids, Qdrant query_points phải nhận Filter MatchAny cho document_id."""
+    mock_client = MagicMock()
+    mock_client.collection_exists.return_value = True
+    mock_response = MagicMock()
+    mock_response.points = [_make_scored_point("p-1", 0.9, "active.pdf", "Nội dung hiệu lực")]
+    mock_client.query_points.return_value = mock_response
+
+    mock_embedding = MagicMock()
+    mock_embedding.embed_query.return_value = [0.05] * 768
+
+    service = VectorRetriever(qdrant_client=mock_client, embed_service=mock_embedding)
+    results = service.retrieve(
+        "Quy chế?",
+        top_k=5,
+        allowed_document_ids=[" doc-1 ", "doc-2", "doc-1", "   "],
+    )
+
+    assert len(results) == 1
+    query_filter = mock_client.query_points.call_args.kwargs["query_filter"]
+    assert len(query_filter.must) == 1
+    condition = query_filter.must[0]
+    assert condition.key == "document_id"
+    assert isinstance(condition.match, MatchAny)
+    assert condition.match.any == ["doc-1", "doc-2"]
+
+
+def test_retriever_short_circuits_on_empty_allowed_document_ids():
+    """Khi allowed_document_ids là [] hoặc toàn chuỗi trắng, trả [] ngay không chạm Qdrant/Embedding."""
+    mock_client = MagicMock()
+    mock_embedding = MagicMock()
+    service = VectorRetriever(qdrant_client=mock_client, embed_service=mock_embedding)
+
+    assert service.retrieve("Quy chế?", allowed_document_ids=[]) == []
+    assert service.retrieve("Quy chế?", allowed_document_ids=["  ", ""]) == []
+    mock_client.collection_exists.assert_not_called()
+    mock_embedding.embed_query.assert_not_called()
+    mock_client.query_points.assert_not_called()
+
+
+def test_retrieve_multi_queries_forwards_allowed_document_ids_and_handles_empty():
+    """retrieve_multi_queries phải truyền allowed_document_ids xuống mọi truy vấn con và rút gọn nếu rỗng."""
+    mock_client = MagicMock()
+    mock_client.collection_exists.return_value = True
+    resp = MagicMock()
+    resp.points = [_make_scored_point("p-1", 0.85, "attt.docx", "Nội dung ATTT")]
+    mock_client.query_points.return_value = resp
+
+    mock_embedding = MagicMock()
+    mock_embedding.embed_query.return_value = [0.06] * 768
+    service = VectorRetriever(qdrant_client=mock_client, embed_service=mock_embedding)
+
+    assert (
+        service.retrieve_multi_queries(
+            ["Ngành ATTT", "Ngành KTDL"],
+            allowed_document_ids=[],
+        )
+        == []
+    )
+    mock_client.query_points.assert_not_called()
+
+    results = service.retrieve_multi_queries(
+        ["Ngành ATTT", "Ngành KTDL"],
+        allowed_document_ids=["doc-a", "doc-b"],
+    )
+    assert len(results) == 1
+    assert mock_client.query_points.call_count == 2
+    for call in mock_client.query_points.call_args_list:
+        assert call.kwargs["query_filter"].must[0].match.any == ["doc-a", "doc-b"]
 
