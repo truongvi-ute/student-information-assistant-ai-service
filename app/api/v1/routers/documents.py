@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 from typing import Any
 
@@ -5,19 +6,24 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
 
 from app.core.config import settings
-from app.core.exceptions import DocumentLoadError, IngestionError
+from app.core.exceptions import DocumentLoadError, IngestionError, VectorDBError
 from app.core.logging import logger
 from app.db.qdrant import get_qdrant_client
 from app.schemas.document import (
     CollectionStatsResponse,
+    DeleteDocumentResponse,
     IngestFromStorageRequest,
     IngestFromStorageResponse,
     IngestionResult,
+    validate_safe_document_id,
 )
 from app.services.ingestion.loader import document_loader
 from app.services.ingestion.pipeline import ingestion_pipeline
 
 router = APIRouter()
+
+CALLBACK_MAX_ATTEMPTS = 3
+CALLBACK_RETRY_BASE_DELAY_SECONDS = 1.0
 
 
 def _resolve_callback_url(payload: IngestFromStorageRequest) -> str:
@@ -33,20 +39,56 @@ def _send_rag_status_callback(callback_url: str, body: dict[str, Any]) -> None:
             "INTERNAL_API_KEY đang rỗng; callback tới %s có thể bị Backend từ chối (401/403).",
             callback_url,
         )
-    try:
-        response = httpx.post(
-            callback_url,
-            json=body,
-            headers={"X-Internal-Api-Key": settings.INTERNAL_API_KEY},
-            timeout=10.0,
-        )
-        response.raise_for_status()
-        logger.info("Đã gửi callback trạng thái RAG tới %s: %s", callback_url, body.get("status"))
-    except Exception as e:
-        logger.error("Không thể gửi callback trạng thái RAG tới %s: %s", callback_url, str(e))
+
+    for attempt in range(1, CALLBACK_MAX_ATTEMPTS + 1):
+        try:
+            response = httpx.post(
+                callback_url,
+                json=body,
+                headers={"X-Internal-Api-Key": settings.INTERNAL_API_KEY},
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            logger.info("Đã gửi callback trạng thái RAG tới %s: %s", callback_url, body.get("status"))
+            return
+        except httpx.HTTPStatusError as e:
+            status_code = e.response.status_code if e.response is not None else 0
+            if 400 <= status_code < 500 and status_code not in {408, 429}:
+                logger.error(
+                    "Backend từ chối callback trạng thái RAG tới %s (HTTP %d): %s",
+                    callback_url,
+                    status_code,
+                    str(e),
+                )
+                return
+            last_error: Exception = e
+        except Exception as e:
+            last_error = e
+
+        if attempt < CALLBACK_MAX_ATTEMPTS:
+            delay = CALLBACK_RETRY_BASE_DELAY_SECONDS * attempt
+            logger.warning(
+                "Gửi callback RAG tới %s thất bại (lần %d/%d): %s. Thử lại sau %.1fs...",
+                callback_url,
+                attempt,
+                CALLBACK_MAX_ATTEMPTS,
+                str(last_error),
+                delay,
+            )
+            time.sleep(delay)
+        else:
+            logger.error(
+                "Không thể gửi callback trạng thái RAG tới %s sau %d lần: %s",
+                callback_url,
+                CALLBACK_MAX_ATTEMPTS,
+                str(last_error),
+            )
 
 
-def _run_storage_ingestion_task(payload: IngestFromStorageRequest) -> None:
+def _run_storage_ingestion_task(
+    payload: IngestFromStorageRequest,
+    attempt_seq: int | None = None,
+) -> None:
     callback_url = _resolve_callback_url(payload)
     try:
         result = ingestion_pipeline.ingest_from_storage(
@@ -54,7 +96,18 @@ def _run_storage_ingestion_task(payload: IngestFromStorageRequest) -> None:
             file_key=payload.file_key,
             filename=payload.filename,
             metadata=payload.metadata,
+            attempt_seq=attempt_seq,
         )
+        if result.status == "superseded" or (
+            attempt_seq is not None
+            and not ingestion_pipeline.is_current_attempt(payload.document_id, attempt_seq)
+        ):
+            logger.info(
+                "Bỏ qua callback RAG cho tài liệu '%s' vì phiên nạp cũ đã bị thay thế.",
+                payload.document_id,
+            )
+            return
+
         if result.status == "success" and result.successful_chunks > 0:
             _send_rag_status_callback(
                 callback_url,
@@ -74,6 +127,15 @@ def _run_storage_ingestion_task(payload: IngestFromStorageRequest) -> None:
                 },
             )
     except Exception as e:
+        if attempt_seq is not None and not ingestion_pipeline.is_current_attempt(
+            payload.document_id, attempt_seq
+        ):
+            logger.info(
+                "Bỏ qua callback FAILED của phiên nạp cũ cho tài liệu '%s': %s",
+                payload.document_id,
+                str(e),
+            )
+            return
         logger.error(
             "Lỗi xử lý nền khi nạp tài liệu '%s' (%s): %s",
             payload.document_id,
@@ -145,13 +207,43 @@ async def ingest_document_from_storage(
         )
 
     normalized_payload = payload.model_copy(update={"filename": filename})
-    background_tasks.add_task(_run_storage_ingestion_task, normalized_payload)
+    attempt_seq = ingestion_pipeline.register_document_attempt(
+        normalized_payload.document_id
+    )
+    background_tasks.add_task(
+        _run_storage_ingestion_task, normalized_payload, attempt_seq
+    )
 
     return IngestFromStorageResponse(
         status="processing",
         document_id=normalized_payload.document_id,
         message="Đã tiếp nhận tài liệu và đang xử lý nạp vào Qdrant trong nền.",
     )
+
+
+@router.delete("/{document_id}", response_model=DeleteDocumentResponse)
+def delete_document_vectors(document_id: str):
+    """Xóa toàn bộ vector của tài liệu khỏi Qdrant khi tài liệu bị lưu trữ (ARCHIVED)."""
+    try:
+        cleaned_id = validate_safe_document_id(document_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    try:
+        ingestion_pipeline.delete_document(cleaned_id)
+        return DeleteDocumentResponse(
+            status="deleted",
+            document_id=cleaned_id,
+            message="Đã xóa dữ liệu vector của tài liệu khỏi Qdrant.",
+        )
+    except IngestionError as e:
+        raise HTTPException(status_code=400, detail=e.message) from e
+    except VectorDBError as e:
+        raise HTTPException(status_code=502, detail=e.message) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Lỗi khi xóa vector tài liệu: {str(e)}"
+        ) from e
 
 
 @router.get("/collection-stats", response_model=CollectionStatsResponse)
