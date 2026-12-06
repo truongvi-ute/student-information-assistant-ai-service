@@ -90,6 +90,12 @@ def _run_storage_ingestion_task(
     attempt_seq: int | None = None,
 ) -> None:
     callback_url = _resolve_callback_url(payload)
+    logger.info(
+        "[Task doc=%s] Bắt đầu nạp nền '%s' (attempt_seq=%s).",
+        payload.document_id,
+        payload.filename,
+        attempt_seq,
+    )
     try:
         result = ingestion_pipeline.ingest_from_storage(
             document_id=payload.document_id,
@@ -141,6 +147,7 @@ def _run_storage_ingestion_task(
             payload.document_id,
             payload.filename,
             str(e),
+            exc_info=settings.DEBUG,
         )
         _send_rag_status_callback(
             callback_url,

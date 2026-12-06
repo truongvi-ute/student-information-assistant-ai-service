@@ -1,6 +1,7 @@
 import contextlib
 import re
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -53,6 +54,7 @@ class IngestionPipeline:
         self._doc_locks: dict[str, threading.Lock] = {}
         self._doc_attempt_seq: dict[str, int] = {}
         self._doc_locks_guard = threading.Lock()
+        self._ingest_execution_lock = threading.Lock()
 
     @staticmethod
     def _validate_document_id(document_id: str) -> str:
@@ -216,6 +218,7 @@ class IngestionPipeline:
                 status="empty",
             )
 
+        chunk_start = time.perf_counter()
         chunks = self.text_chunker.split_documents(extracted_documents)
         if not chunks:
             logger.warning("Không tạo được chunk nào từ các tài liệu.")
@@ -224,6 +227,11 @@ class IngestionPipeline:
                 failed_files=failed_files,
                 status="no_chunks",
             )
+        logger.info(
+            "Đã tách %d chunks trong %.2fs.",
+            len(chunks),
+            time.perf_counter() - chunk_start,
+        )
 
         doc_contents: dict[str, str] = {}
         for doc in extracted_documents:
@@ -233,8 +241,32 @@ class IngestionPipeline:
                 doc_contents[safe_doc_id] = doc.content
 
         logger.info("Đang tạo embedding cho %d chunks...", len(chunks))
+        embed_start = time.perf_counter()
         texts = [self._build_embedding_text(c) for c in chunks]
-        embeddings = self.embedding_service.embed_texts(texts)
+        if should_abort is not None:
+            embeddings = self.embedding_service.embed_texts(
+                texts, should_abort=should_abort
+            )
+        else:
+            embeddings = self.embedding_service.embed_texts(texts)
+
+        if should_abort is not None and should_abort():
+            logger.info(
+                "Phiên nạp của tài liệu %s đã bị thay thế bởi thao tác mới hơn; hủy ghi Storage/Qdrant.",
+                list(doc_contents.keys()),
+            )
+            return IngestionResult(
+                total_files=total_files,
+                total_chunks=len(chunks),
+                successful_chunks=0,
+                failed_files=failed_files,
+                status="superseded",
+            )
+        logger.info(
+            "Hoàn tất tạo embedding cho %d chunks trong %.2fs.",
+            len(chunks),
+            time.perf_counter() - embed_start,
+        )
 
         points: list[PointStruct] = []
         for chunk, vector in zip(chunks, embeddings, strict=True):
@@ -254,19 +286,6 @@ class IngestionPipeline:
             }
             points.append(PointStruct(id=point_id, vector=vector, payload=payload))
 
-        if should_abort is not None and should_abort():
-            logger.info(
-                "Phiên nạp của tài liệu %s đã bị thay thế bởi thao tác mới hơn; hủy ghi Storage/Qdrant.",
-                list(doc_contents.keys()),
-            )
-            return IngestionResult(
-                total_files=total_files,
-                total_chunks=len(chunks),
-                successful_chunks=0,
-                failed_files=failed_files,
-                status="superseded",
-            )
-
         if upload_extracted_markdown:
             for doc_id, markdown_content in doc_contents.items():
                 extracted_key = self.build_extracted_markdown_key(doc_id)
@@ -281,6 +300,7 @@ class IngestionPipeline:
             len(points),
             settings.QDRANT_COLLECTION,
         )
+        upsert_start = time.perf_counter()
         batch_size = 100
         try:
             for i in range(0, len(points), batch_size):
@@ -300,7 +320,11 @@ class IngestionPipeline:
                         )
             raise
 
-        logger.info("Nạp thành công %d chunks vào Qdrant.", len(points))
+        logger.info(
+            "Nạp thành công %d chunks vào Qdrant trong %.2fs.",
+            len(points),
+            time.perf_counter() - upsert_start,
+        )
         return IngestionResult(
             total_files=total_files,
             total_chunks=len(chunks),
@@ -364,6 +388,7 @@ class IngestionPipeline:
 
         init_collection(self.qdrant_client, recreate=recreate_collection)
 
+        convert_start = time.perf_counter()
         try:
             loaded_docs = self.document_loader.load_bytes(
                 file_bytes=file_bytes,
@@ -373,6 +398,14 @@ class IngestionPipeline:
         except Exception as e:
             logger.error("Lỗi khi nạp file từ bytes '%s': %s", filename, str(e))
             raise IngestionError(f"Không thể nạp file '{filename}': {e}") from e
+
+        extracted_chars = sum(len(doc.content) for doc in loaded_docs)
+        logger.info(
+            "Trích xuất Markdown cho '%s': %d ký tự trong %.2fs.",
+            filename,
+            extracted_chars,
+            time.perf_counter() - convert_start,
+        )
 
         return self._index_documents(
             extracted_documents=loaded_docs,
@@ -393,7 +426,15 @@ class IngestionPipeline:
     ) -> IngestionResult:
         """Kéo file từ RustFS/S3 theo file_key, lưu bản Markdown chuẩn hóa và nạp vào Qdrant."""
         cleaned_doc_id = self._validate_document_id(document_id)
-        with self._get_document_lock(cleaned_doc_id):
+        if not self.is_current_attempt(cleaned_doc_id, attempt_seq):
+            logger.info(
+                "Bỏ qua phiên nạp cũ (attempt_seq=%s) cho tài liệu '%s' vì đã có thao tác mới hơn.",
+                attempt_seq,
+                cleaned_doc_id,
+            )
+            return IngestionResult(total_files=1, status="superseded")
+
+        with self._ingest_execution_lock:
             if not self.is_current_attempt(cleaned_doc_id, attempt_seq):
                 logger.info(
                     "Bỏ qua phiên nạp cũ (attempt_seq=%s) cho tài liệu '%s' vì đã có thao tác mới hơn.",
@@ -402,34 +443,59 @@ class IngestionPipeline:
                 )
                 return IngestionResult(total_files=1, status="superseded")
 
-            file_bytes = self.storage_adapter.download_file(file_key)
-            merged_metadata: dict[str, Any] = {
-                **(metadata or {}),
-                "document_id": cleaned_doc_id,
-                "storage_path": file_key,
-            }
-            result = self.ingest_bytes(
-                file_bytes=file_bytes,
-                filename=filename,
-                metadata=merged_metadata,
-                recreate_collection=recreate_collection,
-                upload_extracted_markdown=True,
-                should_abort=lambda: not self.is_current_attempt(
-                    cleaned_doc_id, attempt_seq
-                ),
-            )
-            if result.status == "superseded":
-                return result
-
-            if result.successful_chunks == 0:
-                with contextlib.suppress(Exception):
-                    if self.qdrant_client.collection_exists(settings.QDRANT_COLLECTION):
-                        self._delete_existing_document_points(cleaned_doc_id)
-                with contextlib.suppress(Exception):
-                    self.storage_adapter.delete_file(
-                        self.build_extracted_markdown_key(cleaned_doc_id)
+            with self._get_document_lock(cleaned_doc_id):
+                total_start = time.perf_counter()
+                download_start = time.perf_counter()
+                file_bytes = self.storage_adapter.download_file(file_key)
+                logger.info(
+                    "[Ingest doc=%s] Tải '%s' (%d bytes) trong %.2fs.",
+                    cleaned_doc_id,
+                    file_key,
+                    len(file_bytes),
+                    time.perf_counter() - download_start,
+                )
+                merged_metadata: dict[str, Any] = {
+                    **(metadata or {}),
+                    "document_id": cleaned_doc_id,
+                    "storage_path": file_key,
+                }
+                result = self.ingest_bytes(
+                    file_bytes=file_bytes,
+                    filename=filename,
+                    metadata=merged_metadata,
+                    recreate_collection=recreate_collection,
+                    upload_extracted_markdown=True,
+                    should_abort=lambda: not self.is_current_attempt(
+                        cleaned_doc_id, attempt_seq
+                    ),
+                )
+                if result.status == "superseded":
+                    logger.info(
+                        "[Ingest doc=%s] Dừng phiên nạp '%s' (status=superseded) sau %.2fs.",
+                        cleaned_doc_id,
+                        filename,
+                        time.perf_counter() - total_start,
                     )
-            return result
+                    return result
+
+                if result.successful_chunks == 0:
+                    with contextlib.suppress(Exception):
+                        if self.qdrant_client.collection_exists(settings.QDRANT_COLLECTION):
+                            self._delete_existing_document_points(cleaned_doc_id)
+                    with contextlib.suppress(Exception):
+                        self.storage_adapter.delete_file(
+                            self.build_extracted_markdown_key(cleaned_doc_id)
+                        )
+                logger.info(
+                    "[Ingest doc=%s] Hoàn tất nạp '%s' (status=%s, chunks=%d/%d) trong %.2fs.",
+                    cleaned_doc_id,
+                    filename,
+                    result.status,
+                    result.successful_chunks,
+                    result.total_chunks,
+                    time.perf_counter() - total_start,
+                )
+                return result
 
 
 # Instance mặc định dùng trong toàn bộ ứng dụng

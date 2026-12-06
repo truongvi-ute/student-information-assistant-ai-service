@@ -22,6 +22,12 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "models/gemini-embedding-001"
     EMBEDDING_RPM_LIMIT: int = 50  # Đặt 0 nếu dùng gói trả phí để tắt giới hạn chờ mỗi phút
     EMBEDDING_TPM_LIMIT: int = 20000  # Giới hạn token/phút (Free Tier Gemini là 30,000 TPM)
+    EMBEDDING_BATCH_SIZE: int = Field(
+        default=20,
+        ge=1,
+        le=100,
+        description="Số chunk tối đa mỗi batch embedding",
+    )
     CHAT_MODEL: str = "gemini-2.5-flash"
     GEMINI_TIMEOUT_SECONDS: float = 30.0
 
