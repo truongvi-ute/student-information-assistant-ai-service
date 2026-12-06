@@ -62,6 +62,14 @@ class Settings(BaseSettings):
     # Internal Backend Callback
     BACKEND_INTERNAL_URL: str = "http://localhost:8080"
     INTERNAL_API_KEY: str = Field(default="", description="Internal API key for backend callbacks")
+    REQUIRE_INTERNAL_API_KEY: bool = Field(
+        default=False,
+        description="Bật yêu cầu header X-Internal-Api-Key cho toàn bộ router /v1/**",
+    )
+    CORS_ALLOWED_ORIGINS: str = Field(
+        default="http://localhost:3000,http://localhost:8080",
+        description="Danh sách origin được phép gọi CORS, phân tách bằng dấu phẩy",
+    )
 
 
 settings = Settings()
