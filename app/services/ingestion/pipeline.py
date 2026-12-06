@@ -250,7 +250,7 @@ class IngestionPipeline:
         else:
             embeddings = self.embedding_service.embed_texts(texts)
 
-        if should_abort is not None and should_abort():
+        def _superseded_result() -> IngestionResult:
             logger.info(
                 "Phiên nạp của tài liệu %s đã bị thay thế bởi thao tác mới hơn; hủy ghi Storage/Qdrant.",
                 list(doc_contents.keys()),
@@ -262,6 +262,20 @@ class IngestionPipeline:
                 failed_files=failed_files,
                 status="superseded",
             )
+
+        def _rollback_written_data(*, include_qdrant: bool) -> None:
+            for doc_id in doc_contents:
+                if include_qdrant:
+                    with contextlib.suppress(Exception):
+                        self._delete_existing_document_points(doc_id)
+                if upload_extracted_markdown:
+                    with contextlib.suppress(Exception):
+                        self.storage_adapter.delete_file(
+                            self.build_extracted_markdown_key(doc_id)
+                        )
+
+        if should_abort is not None and should_abort():
+            return _superseded_result()
         logger.info(
             "Hoàn tất tạo embedding cho %d chunks trong %.2fs.",
             len(chunks),
@@ -286,11 +300,17 @@ class IngestionPipeline:
             }
             points.append(PointStruct(id=point_id, vector=vector, payload=payload))
 
+        if should_abort is not None and should_abort():
+            return _superseded_result()
+
         if upload_extracted_markdown:
             for doc_id, markdown_content in doc_contents.items():
                 extracted_key = self.build_extracted_markdown_key(doc_id)
                 self.storage_adapter.upload_text(extracted_key, markdown_content)
                 logger.info("Đã lưu bản Markdown chuẩn hóa lên Storage: %s", extracted_key)
+            if should_abort is not None and should_abort():
+                _rollback_written_data(include_qdrant=False)
+                return _superseded_result()
 
         for doc_id in doc_contents:
             self._delete_existing_document_points(doc_id)
@@ -304,20 +324,19 @@ class IngestionPipeline:
         batch_size = 100
         try:
             for i in range(0, len(points), batch_size):
+                if should_abort is not None and should_abort():
+                    _rollback_written_data(include_qdrant=True)
+                    return _superseded_result()
                 batch = points[i : i + batch_size]
                 self.qdrant_client.upsert(
                     collection_name=settings.QDRANT_COLLECTION,
                     points=batch,
                 )
+                if should_abort is not None and should_abort():
+                    _rollback_written_data(include_qdrant=True)
+                    return _superseded_result()
         except Exception:
-            for doc_id in doc_contents:
-                with contextlib.suppress(Exception):
-                    self._delete_existing_document_points(doc_id)
-                if upload_extracted_markdown:
-                    with contextlib.suppress(Exception):
-                        self.storage_adapter.delete_file(
-                            self.build_extracted_markdown_key(doc_id)
-                        )
+            _rollback_written_data(include_qdrant=True)
             raise
 
         logger.info(
