@@ -1,3 +1,4 @@
+import inspect
 import io
 import tempfile
 import threading
@@ -9,11 +10,12 @@ from unittest.mock import MagicMock, patch
 import docx
 import httpx
 import pytest
-from fastapi import UploadFile
 from fastapi.testclient import TestClient
 from qdrant_client.http.models import PayloadSchemaType
 
-from app.api.v1.routers.documents import _run_storage_ingestion_task, ingest_document
+from app.api.v1.routers import chat as chat_router
+from app.api.v1.routers import documents as documents_router
+from app.api.v1.routers.documents import _run_storage_ingestion_task
 from app.core.config import settings
 from app.core.exceptions import IngestionError, VectorDBError
 from app.db.qdrant import init_collection
@@ -97,16 +99,11 @@ def test_pipeline_ingest_bytes_docx_preserves_filename_and_metadata():
     assert "# Thông báo học vụ" in payload["content"]
 
 
-def test_upload_endpoint_accepts_docx():
-    """Kiểm tra endpoint POST /v1/documents/ingest chấp nhận file .docx và truyền đúng filename."""
+def test_upload_endpoint_accepts_docx(monkeypatch):
+    """Kiểm tra POST /v1/documents/ingest nhận .docx, chạy threadpool và chặn file vượt 50 MiB (HTTP 413)."""
+    assert documents_router.MAX_UPLOAD_FILE_SIZE_BYTES == 50 * 1024 * 1024
     docx_bytes = _create_docx_bytes("Nội dung thử nghiệm upload DOCX.")
-
-    async def _read_bytes() -> bytes:
-        return docx_bytes
-
-    upload_file = MagicMock(spec=UploadFile)
-    upload_file.filename = "huong_dan.docx"
-    upload_file.read = _read_bytes
+    client = TestClient(app)
 
     with patch(
         "app.api.v1.routers.documents.ingestion_pipeline.ingest_bytes"
@@ -118,17 +115,63 @@ def test_upload_endpoint_accepts_docx():
             failed_files=[],
             status="success",
         )
-        coro = ingest_document(file=upload_file)
-        with pytest.raises(StopIteration) as exc_info:
-            coro.send(None)
-        result = exc_info.value.value
+        res = client.post(
+            "/v1/documents/ingest",
+            files={
+                "file": (
+                    "huong_dan.docx",
+                    docx_bytes,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
 
-    assert result.status == "success"
-    assert result.successful_chunks == 1
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "success"
+    assert body["successful_chunks"] == 1
     mock_ingest.assert_called_once_with(
         file_bytes=docx_bytes,
         filename="huong_dan.docx",
     )
+
+    monkeypatch.setattr(documents_router, "MAX_UPLOAD_FILE_SIZE_BYTES", 16)
+    monkeypatch.setattr(documents_router, "UPLOAD_READ_CHUNK_SIZE_BYTES", 8)
+    with patch(
+        "app.api.v1.routers.documents.ingestion_pipeline.ingest_bytes"
+    ) as mock_ingest_limit:
+        mock_ingest_limit.return_value = IngestionResult(
+            total_files=1,
+            total_chunks=1,
+            successful_chunks=1,
+            failed_files=[],
+            status="success",
+        )
+        res_exact = client.post(
+            "/v1/documents/ingest",
+            files={"file": ("exact.txt", b"a" * 16, "text/plain")},
+        )
+        assert res_exact.status_code == 200
+        mock_ingest_limit.assert_called_once_with(
+            file_bytes=b"a" * 16,
+            filename="exact.txt",
+        )
+
+        mock_ingest_limit.reset_mock()
+        res_oversize = client.post(
+            "/v1/documents/ingest",
+            files={"file": ("oversize.txt", b"a" * 17, "text/plain")},
+        )
+        assert res_oversize.status_code == 413
+        mock_ingest_limit.assert_not_called()
+
+
+def test_sync_io_routes_are_not_async_coroutines():
+    """Các route I/O đồng bộ phải dùng def thường để FastAPI tự đẩy vào threadpool."""
+    assert not inspect.iscoroutinefunction(chat_router.search_documents)
+    assert not inspect.iscoroutinefunction(chat_router.chat_with_rag)
+    assert not inspect.iscoroutinefunction(documents_router.get_collection_stats)
+    assert not inspect.iscoroutinefunction(documents_router.delete_document_vectors)
 
 
 def test_pipeline_ingest_from_storage_uploads_markdown_and_deletes_old_points():
@@ -923,4 +966,44 @@ def test_pipeline_rechecks_superseded_before_and_between_writes_and_rolls_back()
     assert mock_qdrant.upsert.call_count == 1
     assert mock_qdrant.delete.call_count == 2
     mock_storage.delete_file.assert_called_once_with("extracted/doc-upsert-abort.md")
+
+
+def test_callback_uses_exponential_backoff_for_five_attempts():
+    """Callback lỗi 503 liên tiếp phải thử đủ 5 lần với độ trễ lũy thừa [1s, 2s, 4s, 8s]."""
+    callback_url = "http://localhost:8080/api/internal/documents/doc-cb-5/rag-status"
+    payload = IngestFromStorageRequest(
+        document_id="doc-cb-5",
+        file_key="documents/doc-cb-5.pdf",
+        filename="cb5.pdf",
+        callback_url=callback_url,
+    )
+    req = httpx.Request("POST", callback_url)
+    resp_503 = httpx.Response(503, request=req)
+
+    with (
+        patch(
+            "app.api.v1.routers.documents.ingestion_pipeline.ingest_from_storage",
+            return_value=IngestionResult(
+                total_files=1,
+                total_chunks=2,
+                successful_chunks=2,
+                failed_files=[],
+                status="success",
+            ),
+        ),
+        patch(
+            "app.api.v1.routers.documents.httpx.post",
+            side_effect=httpx.HTTPStatusError("503", request=req, response=resp_503),
+        ) as mock_post,
+        patch("app.api.v1.routers.documents.time.sleep") as mock_sleep,
+    ):
+        _run_storage_ingestion_task(payload)
+
+    assert mock_post.call_count == 5
+    assert [call_arg.args[0] for call_arg in mock_sleep.call_args_list] == [
+        1.0,
+        2.0,
+        4.0,
+        8.0,
+    ]
 

@@ -5,7 +5,7 @@ from unittest.mock import call, patch
 import pytest
 
 from app.core.config import settings
-from app.core.exceptions import EmbeddingError
+from app.core.exceptions import EmbeddingError, EmbeddingTimeoutError
 from app.services.embedding import EmbeddingService
 
 
@@ -320,4 +320,54 @@ def test_embed_texts_retry_preserves_concurrent_thread_window_quota():
     assert service._window_start == 150.0
     assert service._window_count == 30
     assert service._window_tokens == 18000
+
+
+def test_embed_query_fails_fast_on_429_without_sleeping():
+    """embed_query() khi gặp 429 phải ném EmbeddingError ngay thay vì ngủ 61s."""
+    service = EmbeddingService(rpm_limit=50, max_retries=3)
+    rate_limit_err = RuntimeError("429 Quota exceeded for minute")
+
+    with (
+        patch("app.services.embedding.genai.embed_content", side_effect=rate_limit_err) as mock_embed,
+        patch("app.services.embedding.time.sleep") as mock_sleep,
+        pytest.raises(EmbeddingError, match="429"),
+    ):
+        service.embed_query("Điều kiện tốt nghiệp?")
+
+    assert mock_embed.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+def test_embed_query_raises_embedding_timeout_error_without_retrying():
+    """embed_query() khi bị timeout phải ném EmbeddingTimeoutError ngay không retry."""
+    service = EmbeddingService(rpm_limit=0, transient_max_retries=2)
+
+    with (
+        patch(
+            "app.services.embedding.genai.embed_content",
+            side_effect=TimeoutError("Read timed out"),
+        ) as mock_embed,
+        patch("app.services.embedding.time.sleep") as mock_sleep,
+        pytest.raises(EmbeddingTimeoutError, match="Read timed out"),
+    ):
+        service.embed_query("Học phí học kỳ này?")
+
+    assert mock_embed.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+def test_embed_texts_raises_embedding_timeout_error_after_transient_retries():
+    """embed_texts() retry hết lượt cho lỗi timeout phải ném EmbeddingTimeoutError."""
+    service = EmbeddingService(rpm_limit=0, transient_max_retries=2)
+    timeout_err = RuntimeError("504 Deadline exceeded")
+
+    with (
+        patch("app.services.embedding.genai.embed_content", side_effect=timeout_err) as mock_embed,
+        patch("app.services.embedding.time.sleep") as mock_sleep,
+        pytest.raises(EmbeddingTimeoutError, match="Deadline exceeded"),
+    ):
+        service.embed_texts(["Nội dung quá hạn timeout"])
+
+    assert mock_embed.call_count == 3
+    assert mock_sleep.call_args_list == [call(2.0), call(4.0)]
 

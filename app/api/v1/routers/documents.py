@@ -4,6 +4,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.core.exceptions import DocumentLoadError, IngestionError, VectorDBError
@@ -22,8 +23,29 @@ from app.services.ingestion.pipeline import ingestion_pipeline
 
 router = APIRouter()
 
-CALLBACK_MAX_ATTEMPTS = 3
+CALLBACK_MAX_ATTEMPTS = 5
 CALLBACK_RETRY_BASE_DELAY_SECONDS = 1.0
+MAX_UPLOAD_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MiB
+UPLOAD_READ_CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MiB
+
+
+async def _read_upload_bytes_limited(file: UploadFile, max_bytes: int) -> bytes:
+    """Đọc UploadFile theo từng chunk để chặn file vượt ngưỡng trước khi tràn RAM."""
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        read_size = min(UPLOAD_READ_CHUNK_SIZE_BYTES, max_bytes - total_bytes + 1)
+        chunk = await file.read(read_size)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail="Kích thước file tải lên không được vượt quá 50 MiB.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _resolve_callback_url(payload: IngestFromStorageRequest) -> str:
@@ -66,7 +88,7 @@ def _send_rag_status_callback(callback_url: str, body: dict[str, Any]) -> None:
             last_error = e
 
         if attempt < CALLBACK_MAX_ATTEMPTS:
-            delay = CALLBACK_RETRY_BASE_DELAY_SECONDS * attempt
+            delay = CALLBACK_RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1))
             logger.warning(
                 "Gửi callback RAG tới %s thất bại (lần %d/%d): %s. Thử lại sau %.1fs...",
                 callback_url,
@@ -174,12 +196,13 @@ async def ingest_document(file: UploadFile = File(...)):
             detail=f"Định dạng '{suffix}' không được hỗ trợ. Chỉ chấp nhận: {supported}",
         )
 
-    file_bytes = await file.read()
+    file_bytes = await _read_upload_bytes_limited(file, MAX_UPLOAD_FILE_SIZE_BYTES)
     if not file_bytes:
         raise HTTPException(status_code=400, detail="File tải lên bị rỗng.")
 
     try:
-        return ingestion_pipeline.ingest_bytes(
+        return await run_in_threadpool(
+            ingestion_pipeline.ingest_bytes,
             file_bytes=file_bytes,
             filename=filename,
         )
@@ -254,7 +277,7 @@ def delete_document_vectors(document_id: str):
 
 
 @router.get("/collection-stats", response_model=CollectionStatsResponse)
-async def get_collection_stats():
+def get_collection_stats():
     """Xem số lượng vector points và thông số collection hiện tại trên Qdrant."""
     try:
         client = get_qdrant_client()

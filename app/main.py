@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.routers import chat, documents
 from app.core.config import settings
 from app.core.logging import logger
-from app.db.qdrant import init_collection
+from app.db.qdrant import get_qdrant_client, init_collection
 
 
 @asynccontextmanager
@@ -50,5 +50,20 @@ async def root():
 
 
 @app.get("/health")
-async def health_check():
-    return {"status": "ok"}
+def health_check():
+    try:
+        collection_ready = bool(
+            get_qdrant_client().collection_exists(settings.QDRANT_COLLECTION)
+        )
+        return {
+            "status": "ok",
+            "qdrant": "connected",
+            "collection_ready": collection_ready,
+        }
+    except Exception as e:
+        logger.warning("Health check không kết nối được Qdrant: %s", str(e))
+        return {
+            "status": "degraded",
+            "qdrant": "unreachable",
+            "collection_ready": False,
+        }
