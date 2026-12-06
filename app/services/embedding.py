@@ -1,3 +1,4 @@
+import threading
 import time
 
 import google.generativeai as genai
@@ -37,6 +38,8 @@ class EmbeddingService:
             else timeout_seconds
         )
 
+        self._config_lock = threading.Lock()
+        self._rate_lock = threading.Lock()
         self._configured = False
         self._window_start: float | None = None
         self._window_count = 0
@@ -44,9 +47,12 @@ class EmbeddingService:
 
     def _ensure_configured(self) -> None:
         """Cấu hình Gemini API key theo cơ chế lazy loading với HTTP REST transport."""
-        if not self._configured:
-            genai.configure(api_key=self.api_key, transport="rest")
-            self._configured = True
+        if self._configured:
+            return
+        with self._config_lock:
+            if not self._configured:
+                genai.configure(api_key=self.api_key, transport="rest")
+                self._configured = True
 
     def _validate_vector(self, vector: list[float]) -> None:
         if len(vector) != self.expected_dim:
@@ -70,48 +76,50 @@ class EmbeddingService:
         )
 
     def _reset_rate_window(self) -> None:
-        self._window_start = None
-        self._window_count = 0
-        self._window_tokens = 0
+        with self._rate_lock:
+            self._window_start = None
+            self._window_count = 0
+            self._window_tokens = 0
 
     def _wait_for_rate_window(self, count: int, estimated_tokens: int = 0) -> None:
         """Chủ động chờ sang cửa sổ 60s mới nếu sắp vượt ngưỡng rpm_limit hoặc tpm_limit."""
-        if self.rpm_limit <= 0 and self.tpm_limit <= 0:
-            return
+        with self._rate_lock:
+            if self.rpm_limit <= 0 and self.tpm_limit <= 0:
+                return
 
-        now = time.monotonic()
-        if self._window_start is None or now - self._window_start >= 60.0:
-            self._window_start = now
-            self._window_count = 0
-            self._window_tokens = 0
+            now = time.monotonic()
+            if self._window_start is None or now - self._window_start >= 60.0:
+                self._window_start = now
+                self._window_count = 0
+                self._window_tokens = 0
 
-        exceeds_rpm = self.rpm_limit > 0 and self._window_count + count > self.rpm_limit
-        exceeds_tpm = (
-            self.tpm_limit > 0
-            and self._window_tokens > 0
-            and self._window_tokens + estimated_tokens > self.tpm_limit
-        )
+            exceeds_rpm = self.rpm_limit > 0 and self._window_count + count > self.rpm_limit
+            exceeds_tpm = (
+                self.tpm_limit > 0
+                and self._window_tokens > 0
+                and self._window_tokens + estimated_tokens > self.tpm_limit
+            )
 
-        if exceeds_rpm or exceeds_tpm:
-            # Cộng thêm 1s đệm (61s) để chắc chắn cửa sổ 1 phút của Gemini đã reset
-            wait_seconds = max(0.0, self.RATE_LIMIT_WAIT_SECONDS - (now - self._window_start))
-            if wait_seconds > 0:
-                logger.info(
-                    "Sắp chạm ngưỡng phút (%d/%d chunks, ~%d/%d tokens). Chờ %.1fs trước khi gửi tiếp %d chunks...",
-                    self._window_count,
-                    self.rpm_limit,
-                    self._window_tokens,
-                    self.tpm_limit,
-                    wait_seconds,
-                    count,
-                )
-                time.sleep(wait_seconds)
-            self._window_start = time.monotonic()
-            self._window_count = 0
-            self._window_tokens = 0
+            if exceeds_rpm or exceeds_tpm:
+                # Cộng thêm 1s đệm (61s) để chắc chắn cửa sổ 1 phút của Gemini đã reset
+                wait_seconds = max(0.0, self.RATE_LIMIT_WAIT_SECONDS - (now - self._window_start))
+                if wait_seconds > 0:
+                    logger.info(
+                        "Sắp chạm ngưỡng phút (%d/%d chunks, ~%d/%d tokens). Chờ %.1fs trước khi gửi tiếp %d chunks...",
+                        self._window_count,
+                        self.rpm_limit,
+                        self._window_tokens,
+                        self.tpm_limit,
+                        wait_seconds,
+                        count,
+                    )
+                    time.sleep(wait_seconds)
+                self._window_start = time.monotonic()
+                self._window_count = 0
+                self._window_tokens = 0
 
-        self._window_count += count
-        self._window_tokens += estimated_tokens
+            self._window_count += count
+            self._window_tokens += estimated_tokens
 
     def _call_embed(
         self,
