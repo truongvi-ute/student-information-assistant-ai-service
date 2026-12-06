@@ -114,15 +114,20 @@ class EmbeddingService:
         *,
         was_retried: bool,
     ) -> None:
-        """Cập nhật lại mốc thời gian và quota thực dùng sau khi batch hoàn tất hoặc retry 429."""
+        """Cập nhật cửa sổ rate khi vừa retry 429 mà không đẩy mốc thời gian của batch thường."""
+        if not was_retried:
+            return
         with self._rate_lock:
             if self.rpm_limit <= 0 and self.tpm_limit <= 0:
                 return
             now = time.monotonic()
-            self._window_start = now
-            if was_retried:
+            if self._window_start is None or now - self._window_start >= 60.0:
+                self._window_start = now
                 self._window_count = count
                 self._window_tokens = estimated_tokens
+            else:
+                self._window_count += count
+                self._window_tokens += estimated_tokens
 
     def _wait_for_rate_window(
         self,

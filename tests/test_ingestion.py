@@ -828,3 +828,99 @@ def test_ingest_from_storage_logs_stage_timings(caplog):
     assert "Hoàn tất tạo embedding cho 1 chunks trong" in messages
     assert "[Ingest doc=doc-log-1] Hoàn tất nạp 'log.txt' (status=success, chunks=1/1)" in messages
 
+
+def test_pipeline_rechecks_superseded_before_and_between_writes_and_rolls_back():
+    """Nếu thao tác mới chen vào ngay trước hoặc giữa các bước ghi Storage/Qdrant, phải dừng và rollback."""
+    mock_storage = MagicMock()
+    mock_qdrant = MagicMock()
+    mock_qdrant.collection_exists.return_value = True
+    mock_embedding = MagicMock()
+    mock_embedding.embed_texts.return_value = [[0.2] * 768]
+
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant):
+        pipeline = IngestionPipeline(embed_service=mock_embedding, storage=mock_storage)
+
+    # 1. Superseded ngay trước khi ghi Markdown đầu tiên (sau embed_texts và dựng points)
+    abort_checks = iter([False, True])
+    with patch("app.services.ingestion.pipeline.init_collection"):
+        res_before_write = pipeline.ingest_bytes(
+            file_bytes="Nội dung kiểm thử.".encode(),
+            filename="test.txt",
+            metadata={"document_id": "doc-before-write"},
+            upload_extracted_markdown=True,
+            should_abort=lambda: next(abort_checks),
+        )
+
+    assert res_before_write.status == "superseded"
+    mock_storage.upload_text.assert_not_called()
+    mock_qdrant.delete.assert_not_called()
+    mock_qdrant.upsert.assert_not_called()
+
+    # 2. Superseded trong lúc đang upload Markdown -> xóa file vừa upload, không đụng Qdrant
+    mock_storage.reset_mock()
+    mock_qdrant.reset_mock()
+    mock_storage.download_file.return_value = "Nội dung kiểm thử upload.".encode()
+    seq_upload = pipeline.register_document_attempt("doc-write-abort")
+
+    def _abort_during_upload(*_args, **_kwargs) -> None:
+        pipeline.register_document_attempt("doc-write-abort")
+
+    mock_storage.upload_text.side_effect = _abort_during_upload
+
+    with patch("app.services.ingestion.pipeline.init_collection"):
+        res_after_upload = pipeline.ingest_from_storage(
+            document_id="doc-write-abort",
+            file_key="documents/doc-write-abort.txt",
+            filename="write_abort.txt",
+            attempt_seq=seq_upload,
+        )
+
+    assert res_after_upload.status == "superseded"
+    mock_storage.upload_text.assert_called_once()
+    mock_storage.delete_file.assert_called_once_with("extracted/doc-write-abort.md")
+    mock_qdrant.delete.assert_not_called()
+    mock_qdrant.upsert.assert_not_called()
+
+    # 3. Superseded sau batch upsert đầu tiên -> dừng trước batch 2 và rollback cả Qdrant + Markdown
+    mock_storage.reset_mock()
+    mock_qdrant.reset_mock()
+    mock_storage.upload_text.side_effect = None
+    many_chunks_text = "\n\n".join(f"Đoạn số {i}" for i in range(120)).encode()
+    mock_storage.download_file.return_value = many_chunks_text
+    mock_embedding.embed_texts.side_effect = lambda texts, **_kwargs: [[0.3] * 768 for _ in texts]
+    seq_upsert = pipeline.register_document_attempt("doc-upsert-abort")
+
+    with (
+        patch("app.services.ingestion.pipeline.init_collection"),
+        patch.object(
+            pipeline,
+            "text_chunker",
+            MagicMock(
+                split_documents=MagicMock(
+                    return_value=[
+                        Chunk(
+                            content=f"chunk {i}",
+                            chunk_index=i,
+                            metadata={"document_id": "doc-upsert-abort"},
+                        )
+                        for i in range(120)
+                    ]
+                )
+            ),
+        ),
+    ):
+        mock_qdrant.upsert.side_effect = (
+            lambda **_kwargs: pipeline.register_document_attempt("doc-upsert-abort")
+        )
+        res_during_upsert = pipeline.ingest_from_storage(
+            document_id="doc-upsert-abort",
+            file_key="documents/doc-upsert-abort.txt",
+            filename="upsert_abort.txt",
+            attempt_seq=seq_upsert,
+        )
+
+    assert res_during_upsert.status == "superseded"
+    assert mock_qdrant.upsert.call_count == 1
+    assert mock_qdrant.delete.call_count == 2
+    mock_storage.delete_file.assert_called_once_with("extracted/doc-upsert-abort.md")
+

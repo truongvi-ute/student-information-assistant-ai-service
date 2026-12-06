@@ -45,8 +45,8 @@ def test_embed_texts_waits_when_exceeding_rpm_window():
     def _fake_embed(**kwargs):
         return {"embedding": [mock_vector] * len(kwargs["content"])}
 
-    # Giả lập đồng hồ cho 4 batch: cập nhật mốc sau mỗi batch và ngủ 60s khi vượt 80 chunks
-    clock = iter([100.0, 100.2, 100.5, 100.7, 101.7, 162.0, 162.2, 162.5, 162.7])
+    # Giả lập đồng hồ trôi 1s trước khi ngủ, rồi tăng lên +61s sau khi ngủ
+    clock = iter([100.0, 100.5, 101.0, 162.0, 162.5])
 
     with (
         patch("app.services.embedding.genai.embed_content", side_effect=_fake_embed) as mock_embed,
@@ -73,7 +73,7 @@ def test_embed_texts_no_wait_within_rpm_limit():
 
     with (
         patch("app.services.embedding.genai.embed_content", side_effect=_fake_embed) as mock_embed,
-        patch("app.services.embedding.time.monotonic", side_effect=[10.0, 10.2, 10.5, 10.7]),
+        patch("app.services.embedding.time.monotonic", side_effect=[10.0, 10.5]),
         patch("app.services.embedding.time.sleep") as mock_sleep,
     ):
         vectors = service.embed_texts(texts, batch_size=40)
@@ -113,7 +113,7 @@ def test_embed_texts_waits_when_exceeding_tpm_window():
     def _fake_embed(**kwargs):
         return {"embedding": [mock_vector] * len(kwargs["content"])}
 
-    clock = iter([100.0, 100.2, 101.2, 162.0, 162.2])
+    clock = iter([100.0, 101.0, 162.0])
 
     with (
         patch("app.services.embedding.genai.embed_content", side_effect=_fake_embed) as mock_embed,
@@ -214,7 +214,7 @@ def test_embed_texts_accounts_tokens_after_429_retry_to_prevent_cascade():
     texts = ["A" * 800 for _ in range(30)]
     service = EmbeddingService(rpm_limit=50, tpm_limit=20000, max_retries=2)
 
-    clock = iter([100.0, 162.0, 163.0, 224.0, 224.5])
+    clock = iter([100.0, 162.0, 163.0, 224.0])
     responses = [
         RuntimeError("429 Resource Exhausted"),
         {"embedding": [mock_vector] * 20},
@@ -284,4 +284,40 @@ def test_embed_texts_retries_transient_503_and_timeout():
     assert len(vectors) == 1
     assert mock_embed.call_count == 3
     assert mock_sleep.call_args_list == [call(2.0), call(4.0)]
+
+
+def test_embed_texts_preserves_window_start_across_spaced_batches():
+    """Các batch thường cách nhau theo thời gian không được đẩy lùi _window_start gây ngủ thừa ở giây 60."""
+    mock_vector = [0.03] * settings.QDRANT_VECTOR_SIZE
+    service = EmbeddingService(rpm_limit=50, tpm_limit=100000)
+    clock = iter([0.0, 30.0, 60.0])
+
+    def _fake_embed(**kwargs):
+        return {"embedding": [mock_vector] * len(kwargs["content"])}
+
+    with (
+        patch("app.services.embedding.genai.embed_content", side_effect=_fake_embed) as mock_embed,
+        patch("app.services.embedding.time.monotonic", side_effect=clock),
+        patch("app.services.embedding.time.sleep") as mock_sleep,
+    ):
+        for _ in range(3):
+            service.embed_texts(["chunk ngan" for _ in range(20)], batch_size=20)
+
+    assert mock_embed.call_count == 3
+    mock_sleep.assert_not_called()
+
+
+def test_embed_texts_retry_preserves_concurrent_thread_window_quota():
+    """Khi luồng khác đã mở cửa sổ mới trong lúc chờ 429, _record_batch_completion phải cộng dồn thay vì ghi đè."""
+    service = EmbeddingService(rpm_limit=50, tpm_limit=30000)
+    service._window_start = 150.0
+    service._window_count = 20
+    service._window_tokens = 10000
+
+    with patch("app.services.embedding.time.monotonic", return_value=162.0):
+        service._record_batch_completion(10, 8000, was_retried=True)
+
+    assert service._window_start == 150.0
+    assert service._window_count == 30
+    assert service._window_tokens == 18000
 
