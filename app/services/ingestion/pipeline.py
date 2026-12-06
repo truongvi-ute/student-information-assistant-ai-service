@@ -332,6 +332,9 @@ class IngestionPipeline:
                     collection_name=settings.QDRANT_COLLECTION,
                     points=batch,
                 )
+                if should_abort is not None and should_abort():
+                    _rollback_written_data(include_qdrant=True)
+                    return _superseded_result()
         except Exception:
             _rollback_written_data(include_qdrant=True)
             raise
