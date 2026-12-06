@@ -75,11 +75,22 @@ class EmbeddingService:
             or "resource exhausted" in lowered
         )
 
-    def _reset_rate_window(self) -> None:
+    def _record_batch_completion(
+        self,
+        count: int,
+        estimated_tokens: int,
+        *,
+        was_retried: bool,
+    ) -> None:
+        """Cập nhật lại mốc thời gian và quota thực dùng sau khi batch hoàn tất hoặc retry 429."""
         with self._rate_lock:
-            self._window_start = None
-            self._window_count = 0
-            self._window_tokens = 0
+            if self.rpm_limit <= 0 and self.tpm_limit <= 0:
+                return
+            now = time.monotonic()
+            self._window_start = now
+            if was_retried:
+                self._window_count = count
+                self._window_tokens = estimated_tokens
 
     def _wait_for_rate_window(self, count: int, estimated_tokens: int = 0) -> None:
         """Chủ động chờ sang cửa sổ 60s mới nếu sắp vượt ngưỡng rpm_limit hoặc tpm_limit."""
@@ -121,15 +132,16 @@ class EmbeddingService:
             self._window_count += count
             self._window_tokens += estimated_tokens
 
-    def _call_embed(
+    def _call_embed_with_status(
         self,
         content: str | list[str],
         task_type: str,
         error_prefix: str,
-    ) -> list[float] | list[list[float]]:
-        """Gọi Gemini Embedding API; nếu gặp lỗi 429 theo phút thì chờ 61s rồi thử lại."""
+    ) -> tuple[list[float] | list[list[float]], bool]:
+        """Gọi Gemini Embedding API; trả về vector kèm cờ cho biết có phải retry 429 hay không."""
         self._ensure_configured()
         last_error: Exception | None = None
+        was_rate_limited = False
 
         for attempt in range(self.max_retries + 1):
             try:
@@ -140,11 +152,12 @@ class EmbeddingService:
                     output_dimensionality=self.expected_dim,
                     request_options={"timeout": self.timeout_seconds},
                 )
-                return result["embedding"]
+                return result["embedding"], was_rate_limited
             except Exception as e:
                 last_error = e
                 err_msg = str(e)
                 if attempt < self.max_retries and self._is_rate_limit_error(err_msg):
+                    was_rate_limited = True
                     logger.warning(
                         "Gemini Embedding chạm giới hạn 429 (lần %d/%d). Chờ %.0fs sang phút mới rồi thử lại...",
                         attempt + 1,
@@ -152,13 +165,26 @@ class EmbeddingService:
                         self.RATE_LIMIT_WAIT_SECONDS,
                     )
                     time.sleep(self.RATE_LIMIT_WAIT_SECONDS)
-                    self._reset_rate_window()
                     continue
 
                 logger.error("Lỗi khi gọi Gemini Embedding API: %s", err_msg)
                 raise EmbeddingError(f"{error_prefix}: {e}") from e
 
         raise EmbeddingError(f"{error_prefix}: {last_error}")
+
+    def _call_embed(
+        self,
+        content: str | list[str],
+        task_type: str,
+        error_prefix: str,
+    ) -> list[float] | list[list[float]]:
+        """Gọi Gemini Embedding API; nếu gặp lỗi 429 theo phút thì chờ 61s rồi thử lại."""
+        embeddings, _ = self._call_embed_with_status(
+            content=content,
+            task_type=task_type,
+            error_prefix=error_prefix,
+        )
+        return embeddings
 
     def embed_texts(self, texts: list[str], batch_size: int = 50) -> list[list[float]]:
         """Tạo embedding cho danh sách đoạn văn bản theo từng mẻ (batch) vừa giới hạn TPM/RPM."""
@@ -191,13 +217,18 @@ class EmbeddingService:
                 idx += 1
 
             self._wait_for_rate_window(len(batch), estimated_tokens=batch_tokens)
-            batch_embeddings: list[list[float]] = self._call_embed(
+            batch_embeddings, was_retried = self._call_embed_with_status(
                 content=batch,
                 task_type="retrieval_document",
                 error_prefix="Lỗi tạo embedding",
             )
             for emb in batch_embeddings:
                 self._validate_vector(emb)
+            self._record_batch_completion(
+                len(batch),
+                batch_tokens,
+                was_retried=was_retried,
+            )
             all_embeddings.extend(batch_embeddings)
 
         return all_embeddings
