@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.core.exceptions import (
     EmbeddingError,
+    EmbeddingTimeoutError,
     LLMGenerationError,
     LLMTimeoutError,
     RetrievalError,
@@ -28,6 +29,8 @@ def search_documents(payload: SearchRequest):
             total_found=len(chunks),
             results=chunks,
         )
+    except EmbeddingTimeoutError as e:
+        raise HTTPException(status_code=504, detail=e.message) from e
     except (RetrievalError, EmbeddingError) as e:
         raise HTTPException(status_code=502, detail=e.message) from e
 
@@ -42,7 +45,7 @@ def chat_with_rag(payload: ChatRequest):
             history=payload.history,
             allowed_document_ids=payload.allowed_document_ids,
         )
-    except LLMTimeoutError as e:
+    except (LLMTimeoutError, EmbeddingTimeoutError) as e:
         raise HTTPException(status_code=504, detail=e.message) from e
     except (LLMGenerationError, RetrievalError, EmbeddingError) as e:
         raise HTTPException(status_code=502, detail=e.message) from e

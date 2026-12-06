@@ -5,7 +5,7 @@ from collections.abc import Callable
 import google.generativeai as genai
 
 from app.core.config import settings
-from app.core.exceptions import EmbeddingError
+from app.core.exceptions import EmbeddingError, EmbeddingTimeoutError
 from app.core.logging import logger
 
 
@@ -89,14 +89,18 @@ class EmbeddingService:
         )
 
     @staticmethod
-    def _is_transient_error(exc: Exception, err_msg: str) -> bool:
+    def _is_timeout_error(exc: Exception, err_msg: str) -> bool:
         lowered = err_msg.lower()
         return isinstance(exc, TimeoutError) or any(
+            marker in lowered for marker in ("timeout", "timed out", "deadline")
+        )
+
+    @classmethod
+    def _is_transient_error(cls, exc: Exception, err_msg: str) -> bool:
+        lowered = err_msg.lower()
+        return cls._is_timeout_error(exc, err_msg) or any(
             marker in lowered
             for marker in (
-                "timeout",
-                "timed out",
-                "deadline",
                 "500",
                 "502",
                 "503",
@@ -186,6 +190,7 @@ class EmbeddingService:
         task_type: str,
         error_prefix: str,
         *,
+        retry_on_rate_limit: bool = True,
         retry_transient: bool = True,
         should_abort: Callable[[], bool] | None = None,
     ) -> tuple[list[float] | list[list[float]], bool]:
@@ -215,7 +220,7 @@ class EmbeddingService:
                         raise EmbeddingError(
                             f"{error_prefix}: Gemini Embedding đã hết hạn mức ngày (RPD): {e}"
                         ) from e
-                    if rate_limit_attempts < self.max_retries:
+                    if retry_on_rate_limit and rate_limit_attempts < self.max_retries:
                         if should_abort is not None and should_abort():
                             return [], was_rate_limited
                         rate_limit_attempts += 1
@@ -230,7 +235,10 @@ class EmbeddingService:
                         if should_abort is not None and should_abort():
                             return [], was_rate_limited
                         continue
-                elif (
+                    logger.error("Lỗi khi gọi Gemini Embedding API: %s", err_msg)
+                    raise EmbeddingError(f"{error_prefix}: {e}") from e
+
+                if (
                     retry_transient
                     and transient_attempts < self.transient_max_retries
                     and self._is_transient_error(e, err_msg)
@@ -251,6 +259,10 @@ class EmbeddingService:
                         return [], was_rate_limited
                     continue
 
+                if self._is_timeout_error(e, err_msg):
+                    logger.error("Quá thời gian chờ khi gọi Gemini Embedding API: %s", err_msg)
+                    raise EmbeddingTimeoutError(f"{error_prefix}: {e}") from e
+
                 logger.error("Lỗi khi gọi Gemini Embedding API: %s", err_msg)
                 raise EmbeddingError(f"{error_prefix}: {e}") from e
 
@@ -260,6 +272,7 @@ class EmbeddingService:
         task_type: str,
         error_prefix: str,
         *,
+        retry_on_rate_limit: bool = True,
         retry_transient: bool = True,
     ) -> list[float] | list[list[float]]:
         """Gọi Gemini Embedding API; hỗ trợ chờ 61s với 429 phút và retry ngắn lỗi thoáng qua."""
@@ -267,6 +280,7 @@ class EmbeddingService:
             content=content,
             task_type=task_type,
             error_prefix=error_prefix,
+            retry_on_rate_limit=retry_on_rate_limit,
             retry_transient=retry_transient,
         )
         return embeddings
@@ -348,6 +362,7 @@ class EmbeddingService:
             content=query,
             task_type="retrieval_query",
             error_prefix="Lỗi tạo embedding query",
+            retry_on_rate_limit=False,
             retry_transient=False,
         )
         self._validate_vector(vector)

@@ -5,16 +5,21 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
-from app.core.exceptions import LLMTimeoutError
+from app.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
 from app.main import app
 from app.schemas.request import ChatHistoryMessage
 from app.schemas.response import ChatResponse, RetrievedChunk
-from app.services.inference.generator import NO_CONTEXT_FALLBACK_ANSWER, RAGGenerator
+from app.services.inference.generator import (
+    NO_CONTEXT_FALLBACK_ANSWER,
+    RAGGenerator,
+    rag_generator,
+)
 from app.services.inference.prompts import format_chat_history
 from app.services.inference.query_analyzer import (
     DEFAULT_GREETING_RESPONSE,
     QueryAnalysisResult,
 )
+from app.services.inference.retriever import vector_retriever
 
 
 def _make_passthrough_analyzer(standalone_query: str | None = None) -> MagicMock:
@@ -659,6 +664,46 @@ def test_api_chat_and_search_forward_allowed_document_ids():
         top_k=3,
         allowed_document_ids=["doc-active"],
     )
+
+
+def test_embed_query_timeout_returns_http_504():
+    """Lỗi EmbeddingTimeoutError từ embed_query phải xuyên qua retriever/generator và trả HTTP 504."""
+    client = TestClient(app)
+    mock_qdrant = MagicMock()
+    mock_qdrant.collection_exists.return_value = True
+    mock_analysis = QueryAnalysisResult(
+        intent="academic_rag",
+        standalone_query="Điều kiện tốt nghiệp?",
+        sub_queries=["Điều kiện tốt nghiệp?"],
+        direct_response=None,
+    )
+
+    with (
+        patch.object(vector_retriever, "_custom_client", mock_qdrant),
+        patch.object(
+            vector_retriever.embedding_service,
+            "embed_query",
+            side_effect=EmbeddingTimeoutError("Read timed out"),
+        ),
+        patch.object(
+            rag_generator.query_analyzer,
+            "analyze",
+            return_value=mock_analysis,
+        ),
+    ):
+        res_search = client.post(
+            "/v1/search",
+            json={"query": "Điều kiện tốt nghiệp?", "top_k": 5},
+        )
+        res_chat = client.post(
+            "/v1/chat",
+            json={"question": "Điều kiện tốt nghiệp?", "top_k": 5},
+        )
+
+    assert res_search.status_code == 504
+    assert "Read timed out" in res_search.json()["detail"]
+    assert res_chat.status_code == 504
+    assert "Read timed out" in res_chat.json()["detail"]
 
 
 
