@@ -232,3 +232,56 @@ def test_embed_texts_accounts_tokens_after_429_retry_to_prevent_cascade():
     assert mock_embed.call_count == 3
     assert mock_sleep.call_args_list == [call(61.0), call(60.0)]
 
+
+def test_embed_texts_uses_default_batch_size_from_settings():
+    """Khi không truyền batch_size, embed_texts phải dùng settings.EMBEDDING_BATCH_SIZE (20)."""
+    mock_vector = [0.01] * settings.QDRANT_VECTOR_SIZE
+    texts = [f"chunk {i}" for i in range(45)]
+    service = EmbeddingService(rpm_limit=0)
+
+    def _fake_embed(**kwargs):
+        return {"embedding": [mock_vector] * len(kwargs["content"])}
+
+    with patch("app.services.embedding.genai.embed_content", side_effect=_fake_embed) as mock_embed:
+        vectors = service.embed_texts(texts)
+
+    assert len(vectors) == 45
+    assert [len(c.kwargs["content"]) for c in mock_embed.call_args_list] == [20, 20, 5]
+
+
+def test_embed_texts_fails_fast_on_daily_quota_429():
+    """Khi hết hạn mức ngày (RPD), không ngủ 61s vô ích mà ném EmbeddingError ngay."""
+    service = EmbeddingService(rpm_limit=0, max_retries=3)
+    daily_err = RuntimeError("429 Quota exceeded for quota metric EmbedContentRequestsPerDay")
+
+    with (
+        patch("app.services.embedding.genai.embed_content", side_effect=daily_err) as mock_embed,
+        patch("app.services.embedding.time.sleep") as mock_sleep,
+        pytest.raises(EmbeddingError, match="RPD"),
+    ):
+        service.embed_texts(["Nội dung test RPD"])
+
+    assert mock_embed.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+def test_embed_texts_retries_transient_503_and_timeout():
+    """Các lỗi thoáng qua (TimeoutError, 503) khi nạp nền được thử lại tối đa 2 lần với backoff 2s, 4s."""
+    mock_vector = [0.02] * settings.QDRANT_VECTOR_SIZE
+    service = EmbeddingService(rpm_limit=0, transient_max_retries=2)
+    responses = [
+        TimeoutError("Request timed out"),
+        RuntimeError("503 Service Unavailable"),
+        {"embedding": [mock_vector]},
+    ]
+
+    with (
+        patch("app.services.embedding.genai.embed_content", side_effect=responses) as mock_embed,
+        patch("app.services.embedding.time.sleep") as mock_sleep,
+    ):
+        vectors = service.embed_texts(["Nội dung retry transient"])
+
+    assert len(vectors) == 1
+    assert mock_embed.call_count == 3
+    assert mock_sleep.call_args_list == [call(2.0), call(4.0)]
+

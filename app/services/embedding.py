@@ -12,6 +12,8 @@ class EmbeddingService:
     """Quản lý việc chuyển đổi văn bản sang vector embedding qua Google Gemini API."""
 
     RATE_LIMIT_WAIT_SECONDS = 61.0
+    TRANSIENT_MAX_RETRIES = 2
+    TRANSIENT_RETRY_BASE_SECONDS = 2.0
 
     def __init__(
         self,
@@ -20,6 +22,7 @@ class EmbeddingService:
         rpm_limit: int | None = None,
         tpm_limit: int | None = None,
         max_retries: int = 3,
+        transient_max_retries: int = TRANSIENT_MAX_RETRIES,
         timeout_seconds: float | None = None,
     ):
         self.api_key = api_key or settings.GEMINI_API_KEY
@@ -32,6 +35,7 @@ class EmbeddingService:
             else tpm_limit
         )
         self.max_retries = max(0, max_retries)
+        self.transient_max_retries = max(0, transient_max_retries)
         self.timeout_seconds = (
             settings.GEMINI_TIMEOUT_SECONDS
             if timeout_seconds is None
@@ -73,6 +77,33 @@ class EmbeddingService:
             or "quota" in lowered
             or "rate limit" in lowered
             or "resource exhausted" in lowered
+        )
+
+    @staticmethod
+    def _is_daily_quota_error(err_msg: str) -> bool:
+        lowered = err_msg.lower()
+        return any(
+            marker in lowered
+            for marker in ("perday", "per day", "daily", "requestsperday", "embedcontentrequestsperday")
+        )
+
+    @staticmethod
+    def _is_transient_error(exc: Exception, err_msg: str) -> bool:
+        lowered = err_msg.lower()
+        return isinstance(exc, TimeoutError) or any(
+            marker in lowered
+            for marker in (
+                "timeout",
+                "timed out",
+                "deadline",
+                "500",
+                "502",
+                "503",
+                "504",
+                "unavailable",
+                "connection",
+                "reset",
+            )
         )
 
     def _record_batch_completion(
@@ -137,13 +168,16 @@ class EmbeddingService:
         content: str | list[str],
         task_type: str,
         error_prefix: str,
+        *,
+        retry_transient: bool = True,
     ) -> tuple[list[float] | list[list[float]], bool]:
         """Gọi Gemini Embedding API; trả về vector kèm cờ cho biết có phải retry 429 hay không."""
         self._ensure_configured()
-        last_error: Exception | None = None
+        rate_limit_attempts = 0
+        transient_attempts = 0
         was_rate_limited = False
 
-        for attempt in range(self.max_retries + 1):
+        while True:
             try:
                 result = genai.embed_content(
                     model=self.model,
@@ -154,47 +188,75 @@ class EmbeddingService:
                 )
                 return result["embedding"], was_rate_limited
             except Exception as e:
-                last_error = e
                 err_msg = str(e)
-                if attempt < self.max_retries and self._is_rate_limit_error(err_msg):
-                    was_rate_limited = True
+                if self._is_rate_limit_error(err_msg):
+                    if self._is_daily_quota_error(err_msg):
+                        logger.error("Gemini Embedding đã hết hạn mức ngày (RPD): %s", err_msg)
+                        raise EmbeddingError(
+                            f"{error_prefix}: Gemini Embedding đã hết hạn mức ngày (RPD): {e}"
+                        ) from e
+                    if rate_limit_attempts < self.max_retries:
+                        rate_limit_attempts += 1
+                        was_rate_limited = True
+                        logger.warning(
+                            "Gemini Embedding chạm giới hạn 429 (lần %d/%d). Chờ %.0fs sang phút mới rồi thử lại...",
+                            rate_limit_attempts,
+                            self.max_retries,
+                            self.RATE_LIMIT_WAIT_SECONDS,
+                        )
+                        time.sleep(self.RATE_LIMIT_WAIT_SECONDS)
+                        continue
+                elif (
+                    retry_transient
+                    and transient_attempts < self.transient_max_retries
+                    and self._is_transient_error(e, err_msg)
+                ):
+                    delay = self.TRANSIENT_RETRY_BASE_SECONDS * (2**transient_attempts)
+                    transient_attempts += 1
                     logger.warning(
-                        "Gemini Embedding chạm giới hạn 429 (lần %d/%d). Chờ %.0fs sang phút mới rồi thử lại...",
-                        attempt + 1,
-                        self.max_retries,
-                        self.RATE_LIMIT_WAIT_SECONDS,
+                        "Gemini Embedding gặp lỗi thoáng qua (lần %d/%d): %s. Thử lại sau %.1fs...",
+                        transient_attempts,
+                        self.transient_max_retries,
+                        err_msg,
+                        delay,
                     )
-                    time.sleep(self.RATE_LIMIT_WAIT_SECONDS)
+                    time.sleep(delay)
                     continue
 
                 logger.error("Lỗi khi gọi Gemini Embedding API: %s", err_msg)
                 raise EmbeddingError(f"{error_prefix}: {e}") from e
-
-        raise EmbeddingError(f"{error_prefix}: {last_error}")
 
     def _call_embed(
         self,
         content: str | list[str],
         task_type: str,
         error_prefix: str,
+        *,
+        retry_transient: bool = True,
     ) -> list[float] | list[list[float]]:
-        """Gọi Gemini Embedding API; nếu gặp lỗi 429 theo phút thì chờ 61s rồi thử lại."""
+        """Gọi Gemini Embedding API; hỗ trợ chờ 61s với 429 phút và retry ngắn lỗi thoáng qua."""
         embeddings, _ = self._call_embed_with_status(
             content=content,
             task_type=task_type,
             error_prefix=error_prefix,
+            retry_transient=retry_transient,
         )
         return embeddings
 
-    def embed_texts(self, texts: list[str], batch_size: int = 50) -> list[list[float]]:
+    def embed_texts(self, texts: list[str], batch_size: int | None = None) -> list[list[float]]:
         """Tạo embedding cho danh sách đoạn văn bản theo từng mẻ (batch) vừa giới hạn TPM/RPM."""
         if not texts:
             return []
-        if batch_size <= 0:
+        resolved_batch_size = (
+            settings.EMBEDDING_BATCH_SIZE if batch_size is None else batch_size
+        )
+        if resolved_batch_size <= 0:
             raise ValueError("batch_size phải lớn hơn 0")
 
         effective_batch_size = (
-            min(batch_size, self.rpm_limit) if self.rpm_limit > 0 else batch_size
+            min(resolved_batch_size, self.rpm_limit)
+            if self.rpm_limit > 0
+            else resolved_batch_size
         )
         all_embeddings: list[list[float]] = []
 
@@ -240,6 +302,7 @@ class EmbeddingService:
             content=query,
             task_type="retrieval_query",
             error_prefix="Lỗi tạo embedding query",
+            retry_transient=False,
         )
         self._validate_vector(vector)
         return vector
