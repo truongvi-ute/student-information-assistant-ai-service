@@ -76,7 +76,10 @@ STORAGE_ACCESS_KEY=sia-minio
 STORAGE_SECRET_KEY=12345678
 BACKEND_INTERNAL_URL=http://localhost:8080
 INTERNAL_API_KEY=sia-internal-secret-change-me
+REQUIRE_INTERNAL_API_KEY=false
+CORS_ALLOWED_ORIGINS=http://localhost:3000,http://localhost:8080
 ```
+*(Khi bật `REQUIRE_INTERNAL_API_KEY=true`, cần đặt `INTERNAL_API_KEY` trùng với `AI_SERVICE_INTERNAL_API_KEY` bên `sia-backend/.env`.)*
 
 ---
 
