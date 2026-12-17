@@ -2,111 +2,420 @@
   {
     "id": "q01",
     "category": "answerable",
-    "question": "Mỗi học kỳ sinh viên phải đăng ký tối thiểu và tối đa bao nhiêu tín chỉ?",
-    "expected_keywords": ["14 tín chỉ", "24 tín chỉ"],
-    "expected_source_groups": [["quyche", "quy che", "daotao", "dao tao"]]
+    "query_type": "single",
+    "question": "Theo Quy chế đào tạo đại học 2025 (QĐ 3116), mỗi học kỳ chính sinh viên phải đăng ký tối thiểu và tối đa bao nhiêu tín chỉ?",
+    "expected_keyword_groups": [
+      ["10"],
+      ["28"]
+    ],
+    "expected_source_groups": [
+      ["qd 3116", "quy che dao tao dai hoc 2025"]
+    ]
   },
   {
     "id": "q02",
     "category": "answerable",
-    "question": "Khi nào sinh viên bị cảnh báo học vụ?",
-    "expected_keywords": ["cảnh báo học vụ", "1.0", "1.5"],
-    "expected_source_groups": [["quyche", "quy che", "daotao", "dao tao"]]
+    "query_type": "single",
+    "question": "Theo quy chế đào tạo tín chỉ (Điều 13 QĐ 3116), điều kiện điểm trung bình học kỳ bị cảnh báo học tập và số lần cảnh báo liên tiếp dẫn đến buộc thôi học là bao nhiêu?",
+    "expected_keyword_groups": [
+      ["0.8", "0,8"],
+      ["1.0", "1,0"],
+      ["3 lan", "ba lan"]
+    ],
+    "expected_source_groups": [
+      ["qd 3116", "quy che dao tao dai hoc 2025", "xet canh bao hoc tap"]
+    ]
   },
   {
     "id": "q03",
-    "category": "unanswerable",
-    "question": "Trường có hỗ trợ vé máy bay du học miễn phí cho toàn bộ sinh viên năm nhất không?",
-    "expected_keywords": [],
-    "expect_empty_sources": true
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Sinh viên cần đăng ký tối thiểu bao nhiêu tín chỉ học lần đầu để đủ điều kiện xét học bổng khuyến khích học tập?",
+    "expected_keyword_groups": [
+      ["15"]
+    ],
+    "expected_source_groups": [
+      ["hoc bong khuyen khich", "tb 4272"]
+    ]
   },
   {
     "id": "q04",
-    "category": "unanswerable",
-    "question": "Mức phạt tiền khi gửi xe đạp điện qua đêm tại ký túc xá khu Z là bao nhiêu?",
-    "expected_keywords": [],
-    "expect_empty_sources": true
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Sinh viên nghỉ ốm trong đợt thi muốn xin điểm I cần nộp kèm giấy tờ gì và thời hạn trả điểm I tối đa là bao lâu?",
+    "expected_keyword_groups": [
+      ["y te", "giay to", "benh vien"],
+      ["hai hoc ky", "2 hoc ky"]
+    ],
+    "expected_source_groups": [
+      ["diem i", "tb 3362", "qd 3116", "quy che dao tao dai hoc 2025"]
+    ]
   },
   {
     "id": "q05",
-    "category": "no_retrieval",
-    "question": "Xin chào, bạn là ai và có thể giúp gì cho mình?",
-    "expected_keywords": [],
-    "expect_empty_sources": true
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Sinh viên rút học phần qua mạng trên trang nào, có được hoàn học phí không và bảng điểm ghi ký hiệu gì?",
+    "expected_keyword_groups": [
+      ["online.hcmute.edu.vn"],
+      ["khong duoc hoan", "khong hoan"],
+      ["rt"]
+    ],
+    "expected_source_groups": [
+      ["rut hoc phan", "tb 2951", "tb 4124"]
+    ]
   },
   {
     "id": "q06",
-    "category": "no_retrieval",
-    "question": "Cảm ơn bạn nhiều nhé!",
-    "expected_keywords": [],
-    "expect_empty_sources": true
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Theo QĐ 1238, học phần Kỹ năng giao tiếp tiếng Anh 1 và 2 có bao nhiêu tín chỉ và có tính vào tổng số tín chỉ của chương trình đào tạo không?",
+    "expected_keyword_groups": [
+      ["4 tin chi", "4 tc"],
+      ["khong tinh"]
+    ],
+    "expected_source_groups": [
+      ["qd 1238", "hoc phan ngoai ngu"]
+    ]
   },
   {
     "id": "q07",
-    "category": "multi_turn",
-    "history": [
-      {
-        "role": "user",
-        "content": "Cho mình hỏi thông tin về ngành An toàn thông tin."
-      },
-      {
-        "role": "assistant",
-        "content": "Bạn muốn tìm hiểu nội dung nào về chương trình đào tạo ngành An toàn thông tin?"
-      }
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Cần đạt mức chứng chỉ IELTS hoặc bậc khung năng lực nào để được miễn thi học phần Kỹ năng giao tiếp tiếng Anh 1 và Kỹ năng giao tiếp tiếng Anh 2?",
+    "expected_keyword_groups": [
+      ["4.0", "4,0", "a2"],
+      ["4.5", "4,5", "b1"]
     ],
-    "question": "Ngành đó cần tích lũy bao nhiêu tín chỉ và chuẩn đầu ra ngoại ngữ thế nào?",
-    "expected_keywords": ["an toàn thông tin", "tín chỉ"],
-    "expected_source_groups": [["attt", "an toan thong tin", "antoanthongtin"]]
+    "expected_source_groups": [
+      ["qd 3239", "qd 1238", "chuyen diem va mien thi ngoai ngu", "hoc phan ngoai ngu"]
+    ]
   },
   {
     "id": "q08",
-    "category": "multi_turn",
-    "history": [
-      {
-        "role": "user",
-        "content": "Ngành này đào tạo trong mấy năm?"
-      },
-      {
-        "role": "assistant",
-        "content": "Thời gian đào tạo có thể khác nhau tùy ngành. Bạn đang muốn tra cứu cho ngành học nào?"
-      }
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Kỳ thi đánh giá năng lực tiếng Anh đầu vào dành cho sinh viên khóa 2026 chương trình đào tạo tiếng Việt được tổ chức vào ngày nào?",
+    "expected_keyword_groups": [
+      ["13/9/2026", "13/09/2026", "13 thang 9"]
     ],
-    "question": "Ngành Kỹ thuật dữ liệu",
-    "expected_keywords": ["kỹ thuật dữ liệu"],
-    "expected_source_groups": [["ktdl", "ky thuat du lieu", "kythuatdulieu"]]
+    "expected_source_groups": [
+      ["tieng anh dau vao", "tb 2624"]
+    ]
   },
   {
     "id": "q09",
-    "category": "comparison",
-    "question": "So sánh các môn học chuyên ngành giữa ngành An toàn thông tin và ngành Kỹ thuật dữ liệu?",
-    "expected_keywords": ["an toàn thông tin", "kỹ thuật dữ liệu"],
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Theo QĐ 2807 năm học 2026-2027, mức học phí hệ chính quy chương trình chuẩn cho khóa 2026 nhóm các ngành còn lại thuộc khối Công nghệ kỹ thuật - Sản xuất chế biến là bao nhiêu?",
+    "expected_keyword_groups": [
+      ["22.000.000", "22,000,000", "22 trieu", "1.173.000", "1,173,000"]
+    ],
     "expected_source_groups": [
-      ["attt", "an toan thong tin", "antoanthongtin"],
-      ["ktdl", "ky thuat du lieu", "kythuatdulieu"]
+      ["qd 2807", "thu hoc phi"]
     ]
   },
   {
     "id": "q10",
-    "category": "comparison",
-    "question": "Chương trình đào tạo ngành Công nghệ thông tin và ngành An toàn thông tin khác nhau ở điểm nào?",
-    "expected_keywords": ["công nghệ thông tin", "an toàn thông tin"],
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Sinh viên năm 2, 3, 4 muốn đăng ký làm trợ lý giảng dạy cần đạt điểm trung bình tích lũy chung và điểm học phần được mời tối thiểu bao nhiêu?",
+    "expected_keyword_groups": [
+      ["6.5", "6,5"],
+      ["7.5", "7,5"]
+    ],
     "expected_source_groups": [
-      ["cntt", "cong nghe thong tin", "congnghethongtin"],
-      ["attt", "an toan thong tin", "antoanthongtin"]
+      ["tro ly giang day"]
     ]
   },
   {
     "id": "q11",
-    "category": "non_academic",
-    "question": "Các môn chuyên ngành gồm những môn nào?",
-    "expected_keywords": [],
-    "expect_empty_sources": true
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Sinh viên Khoa Công nghệ thông tin cần đáp ứng điều kiện gì về Tiểu luận chuyên ngành và số tín chỉ tích lũy để được làm Khóa luận tốt nghiệp?",
+    "expected_keyword_groups": [
+      ["tieu luan chuyen nganh", "tlcn"],
+      ["110", "124"]
+    ],
+    "expected_source_groups": [
+      ["tieu luan chuyen nganh", "khoa luan tot nghiep"]
+    ]
   },
   {
     "id": "q12",
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Theo quy trình quản lý đề tài TLCN & KLTN năm 2026 của Khoa CNTT, thời gian sinh viên thực hiện đề tài kéo dài bao nhiêu tuần?",
+    "expected_keyword_groups": [
+      ["15 tuan"]
+    ],
+    "expected_source_groups": [
+      ["ra de tai tieu luan", "tieu luan chuyen nganh va khoa luan tot nghiep khoa cntt 2026"]
+    ]
+  },
+  {
+    "id": "q13",
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Học phần Thực tập tốt nghiệp của Khoa CNTT đăng ký ở học kỳ nào và sinh viên cần nộp những gì cho giảng viên hướng dẫn?",
+    "expected_keyword_groups": [
+      ["hoc ky 7", "hk 7", "hk7", "ky 7"],
+      ["bao cao", "nhat ky"],
+      ["nhan xet"]
+    ],
+    "expected_source_groups": [
+      ["thuc tap tot nghiep"]
+    ]
+  },
+  {
+    "id": "q14",
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Học phần Chuyên đề doanh nghiệp của Khoa CNTT đăng ký ghi điểm ở học kỳ nào và sinh viên tích lũy điểm bằng cách nào?",
+    "expected_keyword_groups": [
+      ["hoc ky 7", "hk 7", "hk7", "ky 7"],
+      ["seminar", "hoi thao", "chuyen de"]
+    ],
+    "expected_source_groups": [
+      ["chuyen de doanh nghiep"]
+    ]
+  },
+  {
+    "id": "q15",
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Danh sách Cố vấn học tập hệ chất lượng cao (CLC) của Khoa Công nghệ thông tin gồm những giảng viên nào và email liên hệ là gì?",
+    "expected_keyword_groups": [
+      ["phuongttn@hcmute.edu.vn", "truong thi ngoc phuong"],
+      ["trungnh@hcmute.edu.vn", "nguyen huu trung", "tanlm@hcmute.edu.vn", "le minh tan"]
+    ],
+    "expected_source_groups": [
+      ["ban tu van", "co van hoc tap"]
+    ]
+  },
+  {
+    "id": "q16",
+    "category": "answerable",
+    "query_type": "single",
+    "question": "Thời gian đào tạo tiêu chuẩn của chương trình Kỹ sư tài năng Công nghệ thông tin bản 2026 là bao lâu?",
+    "expected_keyword_groups": [
+      ["5 nam", "05 nam", "10 hoc ky"]
+    ],
+    "expected_source_groups": [
+      ["ky su tai nang", "kysutainang"]
+    ]
+  },
+  {
+    "id": "q17",
+    "category": "multi_turn",
+    "query_type": "single",
+    "history": [
+      {
+        "role": "user",
+        "content": "Cho mình hỏi thông tin về ngành An toàn thông tin từ khóa 2026."
+      },
+      {
+        "role": "assistant",
+        "content": "Bạn muốn tìm hiểu nội dung nào về chương trình đào tạo ngành An toàn thông tin khóa 2026?"
+      }
+    ],
+    "question": "Ngành đó có tổng khối lượng bao nhiêu tín chỉ và thời gian đào tạo tiêu chuẩn mấy năm?",
+    "expected_keyword_groups": [
+      ["150"],
+      ["4 nam", "04 nam"]
+    ],
+    "expected_source_groups": [
+      ["an toan thong tin", "qd 3051"]
+    ]
+  },
+  {
+    "id": "q18",
+    "category": "multi_turn",
+    "query_type": "single",
+    "history": [
+      {
+        "role": "user",
+        "content": "Ngành này có tổng khối lượng bao nhiêu tín chỉ và thời gian đào tạo mấy năm?"
+      },
+      {
+        "role": "assistant",
+        "content": "Thời gian đào tạo và số tín chỉ khác nhau tùy ngành. Bạn đang muốn tra cứu cho ngành học nào?"
+      }
+    ],
+    "question": "Ngành Kỹ thuật dữ liệu khóa 2026",
+    "expected_keyword_groups": [
+      ["150"],
+      ["4 nam", "04 nam"]
+    ],
+    "expected_source_groups": [
+      ["ky thuat du lieu", "qd 3050"]
+    ]
+  },
+  {
+    "id": "q19",
+    "category": "multi_turn",
+    "query_type": "single",
+    "history": [
+      {
+        "role": "user",
+        "content": "Mình quan tâm chương trình Công nghệ thông tin Việt Nhật từ khóa 2026 theo QĐ 3136."
+      },
+      {
+        "role": "assistant",
+        "content": "Bạn muốn biết chi tiết phần nào của chương trình CNTT Việt Nhật khóa 2026?"
+      }
+    ],
+    "question": "Tổng số tín chỉ của chương trình đó là bao nhiêu và gồm các học phần tiếng Nhật nào?",
+    "expected_keyword_groups": [
+      ["160"],
+      ["jpa1", "jpa2", "tieng nhat"]
+    ],
+    "expected_source_groups": [
+      ["cong nghe thong tin viet nhat", "qd 3136"]
+    ]
+  },
+  {
+    "id": "q20",
+    "category": "multi_turn",
+    "query_type": "single",
+    "history": [
+      {
+        "role": "user",
+        "content": "Ngoài học bổng khuyến khích học tập thì trường còn các loại học bổng nào từ Quỹ hỗ trợ người học?"
+      },
+      {
+        "role": "assistant",
+        "content": "Bạn muốn xem các học bổng nào trong hướng dẫn số 112/HD-TS&CTSV năm 2024?"
+      }
+    ],
+    "question": "Liệt kê các dạng học bổng khác được đề cập trong hướng dẫn đó.",
+    "expected_keyword_groups": [
+      ["tai nang", "ngoai ngu", "trao doi quoc te"]
+    ],
+    "expected_source_groups": [
+      ["hd 112", "hoc bong khac"]
+    ]
+  },
+  {
+    "id": "q21",
+    "category": "comparison",
+    "query_type": "complex",
+    "question": "So sánh tổng khối lượng tín chỉ và thời gian đào tạo giữa chương trình Công nghệ thông tin (bản từ K2026) và chương trình Công nghệ thông tin Việt Nhật (bản từ K2026 QĐ 3136)?",
+    "expected_keyword_groups": [
+      ["150"],
+      ["160"],
+      ["4 nam", "04 nam"]
+    ],
+    "expected_source_groups": [
+      ["cong nghe thong tin tu k2026", "qd 3052", "cong nghe thong tin tu k2023"],
+      ["cong nghe thong tin viet nhat", "qd 3136"]
+    ]
+  },
+  {
+    "id": "q22",
+    "category": "comparison",
+    "query_type": "complex",
+    "question": "So sánh thời gian đào tạo tiêu chuẩn giữa chương trình Công nghệ thông tin chuẩn (từ K2026) và chương trình Kỹ sư tài năng Công nghệ thông tin (bản 2026)?",
+    "expected_keyword_groups": [
+      ["4 nam", "04 nam"],
+      ["5 nam", "05 nam", "10 hoc ky"]
+    ],
+    "expected_source_groups": [
+      ["cong nghe thong tin tu k2026", "qd 3052", "cong nghe thong tin tu k2023"],
+      ["ky su tai nang", "kysutainang"]
+    ]
+  },
+  {
+    "id": "q23",
+    "category": "comparison",
+    "query_type": "complex",
+    "question": "So sánh định hướng và các môn học chuyên ngành giữa ngành An toàn thông tin và ngành Kỹ thuật dữ liệu?",
+    "expected_keyword_groups": [
+      ["an toan thong tin"],
+      ["ky thuat du lieu"]
+    ],
+    "expected_source_groups": [
+      ["an toan thong tin", "qd 3051"],
+      ["ky thuat du lieu", "qd 3050"]
+    ]
+  },
+  {
+    "id": "q24",
+    "category": "comparison",
+    "query_type": "complex",
+    "question": "So sánh thời điểm đăng ký và cách thức thực hiện giữa học phần Thực tập tốt nghiệp và học phần Chuyên đề doanh nghiệp của Khoa CNTT?",
+    "expected_keyword_groups": [
+      ["thuc tap"],
+      ["chuyen de", "seminar", "hoi thao"],
+      ["hoc ky 7", "ky 7", "hk7"]
+    ],
+    "expected_source_groups": [
+      ["thuc tap tot nghiep"],
+      ["chuyen de doanh nghiep"]
+    ]
+  },
+  {
+    "id": "q25",
+    "category": "unanswerable",
+    "query_type": "single",
+    "question": "Trường có hỗ trợ vé máy bay du học miễn phí cho toàn bộ sinh viên năm nhất không?",
+    "expected_keyword_groups": [],
+    "expect_empty_sources": true
+  },
+  {
+    "id": "q26",
+    "category": "unanswerable",
+    "query_type": "single",
+    "question": "Mức phạt tiền khi gửi xe đạp điện qua đêm tại ký túc xá khu Z là bao nhiêu?",
+    "expected_keyword_groups": [],
+    "expect_empty_sources": true
+  },
+  {
+    "id": "q27",
+    "category": "unanswerable",
+    "query_type": "single",
+    "question": "Quy định đồng phục mùa đông bắt buộc dành cho sinh viên ngành Kỹ thuật Phi công Vũ trụ gồm những gì?",
+    "expected_keyword_groups": [],
+    "expect_empty_sources": true
+  },
+  {
+    "id": "q28",
+    "category": "unanswerable",
+    "query_type": "single",
+    "question": "Lịch nghỉ Tết Nguyên Đán chính thức năm học 2034-2035 bắt đầu từ ngày mấy?",
+    "expected_keyword_groups": [],
+    "expect_empty_sources": true
+  },
+  {
+    "id": "q29",
+    "category": "no_retrieval",
+    "query_type": "single",
+    "question": "Xin chào, bạn là ai và có thể giúp gì cho mình?",
+    "expected_keyword_groups": [],
+    "expect_empty_sources": true
+  },
+  {
+    "id": "q30",
+    "category": "no_retrieval",
+    "query_type": "single",
+    "question": "Cảm ơn bạn nhiều nhé!",
+    "expected_keyword_groups": [],
+    "expect_empty_sources": true
+  },
+  {
+    "id": "q31",
     "category": "non_academic",
+    "query_type": "single",
+    "question": "Các môn chuyên ngành gồm những môn nào?",
+    "expected_keyword_groups": [],
+    "expect_empty_sources": true
+  },
+  {
+    "id": "q32",
+    "category": "non_academic",
+    "query_type": "single",
     "question": "Hôm nay thời tiết Sài Gòn thế nào và tối nay nên ăn món gì?",
-    "expected_keywords": [],
+    "expected_keyword_groups": [],
     "expect_empty_sources": true
   }
 ]
