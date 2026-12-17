@@ -18,7 +18,11 @@ class DocumentLoader:
     def __init__(self, registry: DocumentConverterRegistry | None = None) -> None:
         self.registry = registry or converter_registry
 
-    def load_file(self, file_path: str | Path) -> list[ExtractedDocument]:
+    def load_file(
+        self,
+        file_path: str | Path,
+        extra_metadata: dict[str, Any] | None = None,
+    ) -> list[ExtractedDocument]:
         """Đọc một file từ đường dẫn cục bộ và chuyển thành ExtractedDocument Markdown."""
         path = Path(file_path)
         if not path.exists():
@@ -31,13 +35,14 @@ class DocumentLoader:
             )
 
         file_bytes = path.read_bytes()
-        extra_metadata = {
+        merged_metadata: dict[str, Any] = {
+            **(extra_metadata or {}),
             "source": str(path.resolve()),
         }
         return self.load_bytes(
             file_bytes=file_bytes,
             filename=path.name,
-            extra_metadata=extra_metadata,
+            extra_metadata=merged_metadata,
         )
 
     def load_bytes(

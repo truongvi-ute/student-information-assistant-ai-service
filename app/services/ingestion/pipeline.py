@@ -353,7 +353,10 @@ class IngestionPipeline:
         )
 
     def ingest_path(
-        self, target_path: str | Path, recreate_collection: bool = False
+        self,
+        target_path: str | Path,
+        recreate_collection: bool = False,
+        metadata_by_file: dict[str, dict[str, Any]] | None = None,
     ) -> IngestionResult:
         """Nạp tài liệu từ một file cục bộ hoặc toàn bộ thư mục vào Qdrant."""
         path = Path(target_path)
@@ -367,6 +370,7 @@ class IngestionPipeline:
 
         if path.is_file():
             files_to_process = [path]
+            base_dir = path.parent
         else:
             files_to_process = [
                 f
@@ -374,10 +378,20 @@ class IngestionPipeline:
                 if f.is_file()
                 and f.suffix.lower() in self.document_loader.SUPPORTED_EXTENSIONS
             ]
+            base_dir = path
 
         for file_item in files_to_process:
+            item_metadata: dict[str, Any] | None = None
+            if metadata_by_file:
+                rel_key = file_item.relative_to(base_dir).as_posix()
+                item_metadata = metadata_by_file.get(rel_key) or metadata_by_file.get(
+                    file_item.name
+                )
             try:
-                loaded_docs = self.document_loader.load_file(file_item)
+                loaded_docs = self.document_loader.load_file(
+                    file_item,
+                    extra_metadata=item_metadata,
+                )
                 extracted_documents.extend(loaded_docs)
             except Exception as e:
                 logger.warning("Bỏ qua file lỗi %s: %s", file_item.name, str(e))
