@@ -4,6 +4,8 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import settings
 
+MAX_QUERY_LENGTH = 2000
+
 
 def _normalize_allowed_document_ids(v: list[str] | None) -> list[str] | None:
     """Chuẩn hóa danh sách document_id hợp lệ, giữ nguyên phân biệt None và []."""
@@ -32,7 +34,12 @@ class ChatHistoryMessage(BaseModel):
 class SearchRequest(BaseModel):
     """Yêu cầu truy xuất các đoạn tài liệu liên quan từ Vector DB."""
 
-    query: str = Field(..., min_length=1, description="Câu hỏi hoặc từ khóa cần tìm kiếm")
+    query: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_QUERY_LENGTH,
+        description="Câu hỏi hoặc từ khóa cần tìm kiếm",
+    )
     top_k: int = Field(default=5, ge=1, le=20, description="Số lượng đoạn văn bản tối đa cần lấy (1-20)")
     allowed_document_ids: list[str] | None = Field(
         default=None,
@@ -56,7 +63,12 @@ class SearchRequest(BaseModel):
 class ChatRequest(BaseModel):
     """Yêu cầu hỏi đáp RAG dành cho sinh viên."""
 
-    question: str = Field(..., min_length=1, description="Câu hỏi của sinh viên")
+    question: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_QUERY_LENGTH,
+        description="Câu hỏi của sinh viên",
+    )
     history: list[ChatHistoryMessage] = Field(
         default_factory=list,
         max_length=settings.MAX_CHAT_HISTORY_MESSAGES,
