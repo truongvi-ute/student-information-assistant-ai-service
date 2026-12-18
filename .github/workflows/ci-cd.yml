@@ -109,6 +109,55 @@ jobs:
           name: ${{ env.ECR_REPOSITORY }}-fs
           path: trivy-fs.txt
 
+  pr-image:
+    name: PR Docker build, scan and health check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build without AWS credentials
+        run: docker build -t "$ECR_REPOSITORY:pr" -f Dockerfile .
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.ECR_REPOSITORY }}:pr
+          scanners: vuln
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Test container health on an isolated runner network
+        run: |
+          set -euo pipefail
+          docker network create --internal checks
+          opts=(--network checks --health-interval 5s --health-retries 15)
+          docker run -d --name qdrant --network checks qdrant/qdrant:v1.19.1
+          for i in {1..30}; do
+            if docker exec qdrant bash -c 'true > /dev/tcp/127.0.0.1/6333'; then break; fi
+            sleep 2
+          done
+          docker exec qdrant bash -c 'true > /dev/tcp/127.0.0.1/6333'
+          export QDRANT_HOST=qdrant DEBUG=false
+          opts+=(-e QDRANT_HOST -e DEBUG)
+          docker run -d --name app "${opts[@]}" "$ECR_REPOSITORY:pr"
+          uid=$(docker exec app id -u)
+          [[ "$uid" =~ ^[1-9][0-9]*$ ]]
+          for i in {1..60}; do
+            state=$(docker inspect -f '{{.State.Status}} {{.State.Health.Status}}' app)
+            case "$state" in
+              'running healthy') echo "Healthy: $ECR_REPOSITORY"; exit 0 ;;
+              'running starting') sleep 3 ;;
+              *) break ;;
+            esac
+          done
+          docker inspect -f '{{json .State.Health}}' app
+          docker logs --tail 60 app
+          exit 1
+
   stage-5-package:
     name: "5. Build, scan and publish image"
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
