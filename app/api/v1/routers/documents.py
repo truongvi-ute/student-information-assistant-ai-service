@@ -25,7 +25,7 @@ router = APIRouter()
 
 CALLBACK_MAX_ATTEMPTS = 5
 CALLBACK_RETRY_BASE_DELAY_SECONDS = 1.0
-MAX_UPLOAD_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MiB
+MAX_UPLOAD_FILE_SIZE_BYTES = 20 * 1024 * 1024  # 20 MiB
 UPLOAD_READ_CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MiB
 
 
@@ -42,7 +42,7 @@ async def _read_upload_bytes_limited(file: UploadFile, max_bytes: int) -> bytes:
         if total_bytes > max_bytes:
             raise HTTPException(
                 status_code=413,
-                detail="Kích thước file tải lên không được vượt quá 50 MiB.",
+                detail="Kích thước file tải lên không được vượt quá 20 MiB.",
             )
         chunks.append(chunk)
     return b"".join(chunks)

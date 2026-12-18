@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from app.core.config import settings
 from app.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
 from app.main import app
-from app.schemas.request import ChatHistoryMessage
+from app.schemas.request import MAX_QUERY_LENGTH, ChatHistoryMessage, ChatRequest, SearchRequest
 from app.schemas.response import ChatResponse, RetrievedChunk
 from app.services.inference.generator import (
     NO_CONTEXT_FALLBACK_ANSWER,
@@ -706,4 +706,25 @@ def test_embed_query_timeout_returns_http_504():
     assert "Read timed out" in res_chat.json()["detail"]
 
 
+def test_api_chat_and_search_enforce_max_length_2000():
+    """Đồng bộ với Backend: query/question đúng 2000 ký tự hợp lệ, còn 2001 ký tự bị chặn với HTTP 422."""
+    assert MAX_QUERY_LENGTH == 2000
+    valid_text = "a" * MAX_QUERY_LENGTH
+    oversize_text = "a" * (MAX_QUERY_LENGTH + 1)
+
+    chat_req = ChatRequest(question=valid_text)
+    search_req = SearchRequest(query=valid_text)
+    assert len(chat_req.question) == 2000
+    assert len(search_req.query) == 2000
+
+    client = TestClient(app)
+    with patch.object(rag_generator, "answer_question") as mock_chat:
+        res_chat = client.post("/v1/chat", json={"question": oversize_text, "top_k": 5})
+        assert res_chat.status_code == 422
+        mock_chat.assert_not_called()
+
+    with patch.object(vector_retriever, "retrieve") as mock_search:
+        res_search = client.post("/v1/search", json={"query": oversize_text, "top_k": 5})
+        assert res_search.status_code == 422
+        mock_search.assert_not_called()
 
