@@ -1,5 +1,6 @@
 import inspect
 import io
+import json
 import tempfile
 import threading
 import time
@@ -24,6 +25,7 @@ from app.schemas.document import Chunk, IngestFromStorageRequest, IngestionResul
 from app.services.embedding import EmbeddingService
 from app.services.ingestion.chunker import TextChunker
 from app.services.ingestion.pipeline import IngestionPipeline
+from scripts.ingest import load_manifest_metadata
 
 
 def _create_docx_bytes(text: str) -> bytes:
@@ -100,8 +102,8 @@ def test_pipeline_ingest_bytes_docx_preserves_filename_and_metadata():
 
 
 def test_upload_endpoint_accepts_docx(monkeypatch):
-    """Kiểm tra POST /v1/documents/ingest nhận .docx, chạy threadpool và chặn file vượt 50 MiB (HTTP 413)."""
-    assert documents_router.MAX_UPLOAD_FILE_SIZE_BYTES == 50 * 1024 * 1024
+    """Kiểm tra POST /v1/documents/ingest nhận .docx, chạy threadpool và chặn file vượt 20 MiB (HTTP 413)."""
+    assert documents_router.MAX_UPLOAD_FILE_SIZE_BYTES == 20 * 1024 * 1024
     docx_bytes = _create_docx_bytes("Nội dung thử nghiệm upload DOCX.")
     client = TestClient(app)
 
@@ -163,6 +165,7 @@ def test_upload_endpoint_accepts_docx(monkeypatch):
             files={"file": ("oversize.txt", b"a" * 17, "text/plain")},
         )
         assert res_oversize.status_code == 413
+        assert "20 MiB" in res_oversize.json()["detail"]
         mock_ingest_limit.assert_not_called()
 
 
@@ -1006,4 +1009,59 @@ def test_callback_uses_exponential_backoff_for_five_attempts():
         4.0,
         8.0,
     ]
+
+
+def test_ingest_path_applies_manifest_title_and_description(tmp_path):
+    """Kiểm tra load_manifest_metadata + ingest_path gắn đúng title và description vào vector embedding và payload."""
+    docs_dir = tmp_path / "docs"
+    sub_dir = docs_dir / "01_Toan_truong"
+    sub_dir.mkdir(parents=True)
+    doc_file = sub_dir / "quy_che.txt"
+    doc_file.write_text(
+        "Sinh viên đăng ký tối thiểu 10 tín chỉ và tối đa 28 tín chỉ mỗi học kỳ.",
+        encoding="utf-8",
+    )
+
+    manifest_file = docs_dir / "manifest.json"
+    manifest_file.write_text(
+        json.dumps(
+            [
+                {
+                    "path": "01_Toan_truong/quy_che.txt",
+                    "folder": "01_Toan_truong",
+                    "title": "Quy chế đào tạo 2025",
+                    "description": "Quy định 10-28 tín chỉ mỗi học kỳ chính.",
+                    "allow_download": True,
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    metadata_by_file = load_manifest_metadata(manifest_file)
+    mock_embedding = MagicMock()
+    mock_embedding.embed_texts.return_value = [[0.25] * 768]
+    mock_qdrant = MagicMock()
+    mock_qdrant.collection_exists.return_value = True
+
+    with patch("app.services.ingestion.pipeline.get_qdrant_client", return_value=mock_qdrant):
+        test_pipeline = IngestionPipeline(embed_service=mock_embedding)
+        result = test_pipeline.ingest_path(
+            docs_dir,
+            metadata_by_file=metadata_by_file,
+        )
+
+    assert result.status == "success"
+    assert result.successful_chunks == 1
+
+    embedded_inputs = mock_embedding.embed_texts.call_args.args[0]
+    assert embedded_inputs[0].startswith(
+        "[Tài liệu: Quy chế đào tạo 2025 | Mô tả: Quy định 10-28 tín chỉ mỗi học kỳ chính.]\n"
+    )
+
+    upserted_points = mock_qdrant.upsert.call_args.kwargs["points"]
+    assert upserted_points[0].payload["title"] == "Quy chế đào tạo 2025"
+    assert upserted_points[0].payload["description"] == "Quy định 10-28 tín chỉ mỗi học kỳ chính."
+
 
