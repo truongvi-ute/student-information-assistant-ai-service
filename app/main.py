@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.routers import chat, documents
@@ -80,3 +80,11 @@ def health_check():
             "qdrant": "unreachable",
             "collection_ready": False,
         }
+
+@app.head("/ready", include_in_schema=False)
+@app.get("/ready")
+def readiness():
+    state = health_check()
+    if state.get("status") != "ok" or state.get("collection_ready") is not True:
+        raise HTTPException(status_code=503, detail="not_ready")
+    return {"status": "ok", "collection_ready": True}
