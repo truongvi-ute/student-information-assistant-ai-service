@@ -55,6 +55,37 @@ def test_storage_adapter_download_file_success_and_empty_key():
         adapter.download_file("   ")
 
 
+def test_download_rejects_large_object_before_reading():
+    client = MagicMock()
+    body = MagicMock()
+    client.get_object.return_value = {"Body": body, "ContentLength": 50_000_001}
+
+    with pytest.raises(StorageError, match="50 MB"):
+        StorageAdapter(s3_client=client).download_file("large.pdf")
+
+    body.read.assert_not_called()
+    body.close.assert_called_once()
+
+
+@pytest.mark.parametrize("metadata", [{}, {"ContentLength": 16}])
+def test_download_checks_stream_size_at_boundary(monkeypatch, metadata):
+    monkeypatch.setattr("app.services.storage.MAX_UPLOAD_FILE_SIZE_BYTES", 16)
+    monkeypatch.setattr("app.services.storage.UPLOAD_READ_CHUNK_SIZE_BYTES", 8)
+    client = MagicMock()
+    adapter = StorageAdapter(s3_client=client)
+    exact = io.BytesIO(b"x" * 16)
+    client.get_object.return_value = {"Body": exact, **metadata}
+    assert adapter.download_file("exact.pdf") == b"x" * 16
+    assert exact.closed
+
+    oversized = MagicMock(wraps=io.BytesIO(b"x" * 17))
+    client.get_object.return_value = {"Body": oversized, **metadata}
+    with pytest.raises(StorageError, match="50 MB"):
+        adapter.download_file("oversized.pdf")
+    oversized.read.assert_called_with(1)
+    oversized.close.assert_called_once()
+
+
 def test_storage_adapter_upload_text_and_error_handling():
     """Kiểm tra upload_text ghi UTF-8 markdown và map ClientError sang StorageError."""
     mock_client = MagicMock()

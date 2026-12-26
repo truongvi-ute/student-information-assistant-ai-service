@@ -1,6 +1,12 @@
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Cùng đơn vị MB thập phân với Backend và Web.
+MAX_UPLOAD_FILE_SIZE_MB = 50
+MAX_UPLOAD_FILE_SIZE_BYTES = MAX_UPLOAD_FILE_SIZE_MB * 1_000_000
+UPLOAD_READ_CHUNK_SIZE_BYTES = 1024 * 1024
+UPLOAD_SIZE_ERROR = f"Kích thước file tải lên không được vượt quá {MAX_UPLOAD_FILE_SIZE_MB} MB."
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(

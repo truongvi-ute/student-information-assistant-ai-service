@@ -114,6 +114,13 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 ---
 
+## Giới hạn kích thước tài liệu qua API
+
+Mỗi tệp được phép có kích thước tối đa **50 MB (50.000.000 byte)**, đồng bộ với Backend và Web.
+
+- `POST /v1/documents/ingest` trả về HTTP 413 nếu tệp vượt giới hạn.
+- `POST /v1/documents/ingest-from-storage` trả về HTTP 202 khi tiếp nhận yêu cầu hợp lệ. Nếu tệp trên RustFS/S3 vượt giới hạn, tác vụ nền dừng trước khi tạo vector và báo `FAILED` cho Backend qua callback.
+
 ## 📥 Nạp tài liệu từ đường dẫn qua CLI (Ingestion)
 
 Đảm bảo container Qdrant đang chạy (`docker compose up -d`), đã cấu hình `GEMINI_API_KEY` trong `.env`, và terminal đang đứng tại thư mục `sia-ai-service` (`.venv` đã kích hoạt hoặc gọi trực tiếp Python trong `.venv`).
