@@ -1,4 +1,5 @@
 import time
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -6,7 +7,12 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 
-from app.core.config import settings
+from app.core.config import (
+    MAX_UPLOAD_FILE_SIZE_BYTES,
+    UPLOAD_READ_CHUNK_SIZE_BYTES,
+    UPLOAD_SIZE_ERROR,
+    settings,
+)
 from app.core.exceptions import DocumentLoadError, IngestionError, VectorDBError
 from app.core.logging import logger
 from app.db.qdrant import get_qdrant_client
@@ -25,27 +31,19 @@ router = APIRouter()
 
 CALLBACK_MAX_ATTEMPTS = 5
 CALLBACK_RETRY_BASE_DELAY_SECONDS = 1.0
-MAX_UPLOAD_FILE_SIZE_BYTES = 20 * 1024 * 1024  # 20 MiB
-UPLOAD_READ_CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MiB
 
 
 async def _read_upload_bytes_limited(file: UploadFile, max_bytes: int) -> bytes:
     """Đọc UploadFile theo từng chunk để chặn file vượt ngưỡng trước khi tràn RAM."""
-    chunks: list[bytes] = []
-    total_bytes = 0
+    buffer = BytesIO()
     while True:
-        read_size = min(UPLOAD_READ_CHUNK_SIZE_BYTES, max_bytes - total_bytes + 1)
+        read_size = min(UPLOAD_READ_CHUNK_SIZE_BYTES, max_bytes - buffer.tell() + 1)
         chunk = await file.read(read_size)
         if not chunk:
-            break
-        total_bytes += len(chunk)
-        if total_bytes > max_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail="Kích thước file tải lên không được vượt quá 20 MiB.",
-            )
-        chunks.append(chunk)
-    return b"".join(chunks)
+            return buffer.getvalue()
+        if buffer.tell() + len(chunk) > max_bytes:
+            raise HTTPException(status_code=413, detail=UPLOAD_SIZE_ERROR)
+        buffer.write(chunk)
 
 
 def _resolve_callback_url(payload: IngestFromStorageRequest) -> str:

@@ -1,9 +1,16 @@
+from io import BytesIO
+
 import boto3
 from botocore.client import BaseClient
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-from app.core.config import settings
+from app.core.config import (
+    MAX_UPLOAD_FILE_SIZE_BYTES,
+    UPLOAD_READ_CHUNK_SIZE_BYTES,
+    UPLOAD_SIZE_ERROR,
+    settings,
+)
 from app.core.exceptions import StorageError
 from app.core.logging import logger
 
@@ -57,7 +64,19 @@ class StorageAdapter:
             )
             body = response["Body"]
             try:
-                return body.read()
+                if response.get("ContentLength", 0) > MAX_UPLOAD_FILE_SIZE_BYTES:
+                    raise StorageError(UPLOAD_SIZE_ERROR)
+
+                # Kiểm tra cả dữ liệu thực nếu kho không cung cấp đúng ContentLength.
+                buffer = BytesIO()
+                while True:
+                    remaining = MAX_UPLOAD_FILE_SIZE_BYTES - buffer.tell()
+                    chunk = body.read(min(UPLOAD_READ_CHUNK_SIZE_BYTES, remaining + 1))
+                    if not chunk:
+                        return buffer.getvalue()
+                    if len(chunk) > remaining:
+                        raise StorageError(UPLOAD_SIZE_ERROR)
+                    buffer.write(chunk)
             finally:
                 if hasattr(body, "close"):
                     body.close()

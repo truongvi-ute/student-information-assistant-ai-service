@@ -102,8 +102,8 @@ def test_pipeline_ingest_bytes_docx_preserves_filename_and_metadata():
 
 
 def test_upload_endpoint_accepts_docx(monkeypatch):
-    """Kiểm tra POST /v1/documents/ingest nhận .docx, chạy threadpool và chặn file vượt 20 MiB (HTTP 413)."""
-    assert documents_router.MAX_UPLOAD_FILE_SIZE_BYTES == 20 * 1024 * 1024
+    """Kiểm tra POST /v1/documents/ingest nhận .docx và chặn file vượt 50 MB (HTTP 413)."""
+    assert documents_router.MAX_UPLOAD_FILE_SIZE_BYTES == 50_000_000
     docx_bytes = _create_docx_bytes("Nội dung thử nghiệm upload DOCX.")
     client = TestClient(app)
 
@@ -165,7 +165,7 @@ def test_upload_endpoint_accepts_docx(monkeypatch):
             files={"file": ("oversize.txt", b"a" * 17, "text/plain")},
         )
         assert res_oversize.status_code == 413
-        assert "20 MiB" in res_oversize.json()["detail"]
+        assert "50 MB" in res_oversize.json()["detail"]
         mock_ingest_limit.assert_not_called()
 
 

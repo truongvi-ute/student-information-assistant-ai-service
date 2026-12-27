@@ -21,9 +21,9 @@ VALID_CATEGORIES = frozenset(
 
 
 def test_eval_dataset_integrity_and_schema():
-    """Bộ eval/dataset.json phải đủ >= 30 mẫu, ID duy nhất và đúng schema cho mọi category."""
+    """Bộ eval/dataset.json phải có ít nhất 60 mẫu, ID duy nhất và đúng schema cho mọi category."""
     items = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
-    assert len(items) >= 30
+    assert len(items) >= 60
 
     seen_ids: set[str] = set()
     for item in items:
